@@ -1,5 +1,8 @@
 # revision-compare
 
+Current version: **0.1.0** (`python3 revision_compare.py --version`). The HTML and Markdown
+reports record the version that generated them.
+
 > Status: working script (`revision_compare.py`), tested against a sample project.
 
 Compare the components (name, purl, version, license) of FOSSA project revisions
@@ -44,6 +47,7 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title scanoss 
 
 | Option | Description |
 |---|---|
+| `--version` | Print the script version and exit. |
 | `--start` / `--end` | Date range on revision `createdAt`, as `YYYY-MM-DD` (UTC, `--end` inclusive) or ISO 8601. Both optional. |
 | `--project` | Project locator, e.g. `custom+63813/my-project`. Repeatable. |
 | `--title` | Projects whose title contains this text. |

@@ -37,6 +37,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+__version__ = "0.1.0"
+
 FOSSA_API = "https://app.fossa.com/api"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -66,6 +68,7 @@ def parse_date(value: str, end_of_day: bool = False) -> datetime:
 
 
 parser = argparse.ArgumentParser(description="Report component changes between FOSSA project revisions in a date range.")
+parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 parser.add_argument("--start", type=parse_date,
                     help="Only revisions created on/after this date (YYYY-MM-DD or ISO 8601, UTC). Default: no lower bound.")
 parser.add_argument("--end", type=lambda v: parse_date(v, end_of_day=True),
@@ -326,6 +329,7 @@ def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
     return {
+        "version": __version__,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "start": args.start.strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
         "end": args.end.strftime("%Y-%m-%d %H:%M UTC") if args.end else "(now)",
@@ -366,7 +370,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict]) -> None
         f"- **Range:** {meta['start']} → {meta['end']}",
         f"- **Mode:** {meta['mode']}",
         f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
-        f"- **Generated:** {meta['generated']}",
+        f"- **Generated:** {meta['generated']} by revision_compare.py {meta['version']}",
         "",
         "| Change | Count |",
         "|---|---:|",
@@ -498,7 +502,7 @@ const badge = c => `<span class="badge ${c}">${LABELS[c] || c}</span>`;
 const m = DATA.meta;
 
 document.getElementById("meta").textContent =
-  `${m.start} → ${m.end} · ${m.mode} comparisons · ${m.projects} project(s), ${m.comparisons} comparison(s) · generated ${m.generated}`;
+  `${m.start} → ${m.end} · ${m.mode} comparisons · ${m.projects} project(s), ${m.comparisons} comparison(s) · generated ${m.generated} by revision_compare.py ${m.version}`;
 document.getElementById("cards").innerHTML = Object.entries(m.totals)
   .map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("");
 
