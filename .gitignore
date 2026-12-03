@@ -133,3 +133,4 @@ fossa.debug.json.gz
 .atl/
 .idea/
 *.csv
+.DS_Store
