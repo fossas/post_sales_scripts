@@ -1,0 +1,174 @@
+# revision-compare
+
+> Status: working script (`revision_compare.py`), tested against a sample project.
+
+Compare the components (name, purl, version, license) of FOSSA project revisions
+within a date range, and report what was **added**, **removed**, **updated**
+(version change) or had a **license change** between consecutive revisions.
+
+## Prerequisites
+
+- Python 3 with `requests` (see `python/requirements.txt`).
+- A **full** FOSSA API token. Push-only tokens are rejected with
+  `403 ForbiddenError (code 2005): "This request is not permitted using a push-only API Token"`.
+  Create one under *Account Settings → Integrations → API* with "Push only" unchecked.
+- Provide the token as `FOSSA_API_KEY`, e.g. in a `.env` file in this directory
+  (ignored by git):
+
+  ```bash
+  echo 'FOSSA_API_KEY=your-token' > .env
+  chmod 600 .env
+  ```
+
+## Usage
+
+```bash
+cd python/scripts/revision-compare
+
+# All projects, all branches, revisions created in December 2026
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31
+
+# One project, one branch
+python3 revision_compare.py --start 2026-12-01 \
+  --project "custom+63813/revision-compare-sample" --branch main
+
+# Projects whose title contains "scanoss", one summary diff per branch
+python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
+```
+
+| Option | Description |
+|---|---|
+| `--start` / `--end` | Date range on revision `createdAt`, as `YYYY-MM-DD` (UTC, `--end` inclusive) or ISO 8601. Both optional. |
+| `--project` | Project locator, e.g. `custom+63813/my-project`. Repeatable. Default: all projects in the org. |
+| `--title` | Only projects whose title contains this text. |
+| `--branch` | Only these branches. Repeatable. Default: all branches. |
+| `--include-tags` | Also compare revisions on tags (branches only by default). |
+| `--boundary` | One diff per branch, baseline vs last revision in range, instead of consecutive pairs. |
+| `--no-baseline` | Don't use the last revision *before* `--start` as the baseline. |
+| `--include-unchanged` | Also write a row with `change=unchanged` for components present and unchanged in both revisions, giving the full component list. |
+| `--csv` | Output path (default `./revision_compare_results.csv`). |
+| `--json-dir` | Also save each revision's raw dependency list as JSON. |
+
+### How it works
+
+1. Select projects (`--project`, or `GET /v2/projects`, optionally filtered by `--title`).
+2. List each project's revisions per branch (`GET /projects/{locator}/revisions`).
+3. Keep revisions whose `createdAt` falls within `--start` / `--end`
+   (the API has no date filter, so this is done client-side).
+4. On each branch, sort by `createdAt` and compare each revision with the previous one.
+   The first revision in range is compared with the last revision **before** `--start`
+   (if any), so changes introduced by the first in-range scan are not lost.
+5. Fetch dependencies per revision (`GET /v2/revisions/{locator}/dependencies`, cached),
+   match components by locator without version, and write one CSV row per change.
+   A component with several kinds of change (e.g. version and depth) gets one row per kind.
+
+Unresolved revisions (still being analyzed) are skipped with a warning.
+
+### Output
+
+| Column | Description |
+|---|---|
+| `project`, `branch` | Project locator and branch (or `tag:<ref>`) |
+| `from_revision`, `to_revision`, `from_date`, `to_date` | The two revisions compared and their `createdAt` |
+| `change` | `added`, `removed`, `updated` (version), `license_changed`, `depth_changed` (direct ↔ transitive), or `unchanged` (only with `--include-unchanged`) |
+| `name` | Component title as shown in FOSSA |
+| `purl` | Package URL derived from the locator (new version; old version for `removed`) |
+| `package` | Locator without version, e.g. `mvn+org.apache.commons:commons-lang3` |
+| `from_version`, `to_version` | Empty for `added` / `removed` respectively |
+| `from_licenses`, `to_licenses` | `;`-separated SPDX ids; `unknown` when FOSSA has no license data |
+| `from_depth`, `to_depth` | `direct` or `transitive`; empty for `added` / `removed` respectively. A component can move between them, e.g. dropped as a direct dependency but still pulled in transitively |
+
+purl mapping: `mvn`→`maven`, `npm`, `pip`→`pypi`, `gem`, `go`→`golang`, `nuget`,
+`cargo`, `comp`→`composer`, `pod`→`cocoapods`, `hex`, `pub`, `conda`, `hackage`, `swift`;
+`git+github.com/...`→`pkg:github`, other `git` hosts→`pkg:generic` with `vcs_url`.
+Other fetchers (e.g. `archive`, `url`, `user`) get an empty purl.
+
+## API findings
+
+Base URL `https://app.fossa.com/api`, header `Authorization: Bearer <token>`.
+Locators must be fully URL-encoded (`quote(locator, safe="")`).
+
+| Purpose | Endpoint | Notes |
+|---|---|---|
+| List projects | `GET /v2/projects?page&count` | Filters: `title`, `labels[]`, `teamId[]`, `lastRevisionWithin` (days) |
+| List revisions | `GET /projects/{projectLocator}/revisions` | Returns `{branch: {ref: [rev]}, tag: {ref: [rev]}}`; each revision has `locator`, `createdAt`, `revision_timestamp`, `resolved`, `source` |
+| Dependencies | `GET /v2/revisions/{revisionLocator}/dependencies?page&count` | Per dependency: `locator`, `title`, `version`, `licenses[]`, `depth`, `isUnknown`, `isIgnored` |
+| CycloneDX SBOM | `GET /v2/revisions/{revisionLocator}/attribution/download?format=CYCLONEDX_JSON` | Has `purl`, but see limitations below |
+
+There is **no native endpoint to diff dependencies between two revisions**; the diff is done client-side.
+
+The project's `lastAnalyzed` (from `/v2/projects`) only reflects its **default branch**, so it
+can't be used to skip projects: revisions on other branches would be missed.
+
+Notes:
+
+- A revision is identified by its commit SHA (or `fossa analyze --revision`).
+  Re-analyzing the same commit **overwrites** that revision; it does not add a new one.
+  A `revisionScanId` in an app URL is a scan *of* a revision, not a separate revision.
+- Components are matched across revisions by locator without the version
+  (`mvn+org.apache.ant:ant$1.10.15` → `mvn+org.apache.ant:ant`). No duplicate keys
+  were seen within a single revision.
+
+### Creating test data
+
+Each scan must produce a new revision on the same branch, e.g. from a project checkout:
+
+```bash
+# edit a dependency manifest (bump / add / remove), then:
+git commit -am "test: change deps" && fossa analyze --branch main
+# or, without committing:
+fossa analyze --branch main --revision "test-$(date +%s)"
+```
+
+Verified against `custom+63813/git@github.com:scanoss/scanoss.java.git` (`master`, 2 revisions,
+19 → 23 dependencies, 4 additions detected).
+
+A dedicated local sample lives at `/Users/egans/Development/fossa/test_repos/revision-compare-sample`
+(FOSSA project `custom+63813/revision-compare-sample`, scanned with
+`fossa analyze --project revision-compare-sample --branch main`). Without a git remote the
+CLI uses a timestamp as the revision, so every scan is a new revision. Revision 2 changed
+the baseline as follows, and all change types were detected:
+
+| Change | Component |
+|---|---|
+| updated | `commons-lang3` 3.12.0 → 3.14.0, `scala-library` 2.13.8 → 2.13.10 (transitive) |
+| removed | `guava` 32.1.3-jre and its 6 transitive dependencies |
+| added | `httpclient5` 5.3.1, `httpcore5` / `httpcore5-h2` 5.2.4 (transitive) |
+| license changed | `akka-actor_2.13` 2.6.20 `Apache-2.0` → 2.7.0 *(no license)* |
+
+Revision 3 (consecutive diff vs revision 2, 5 changes):
+
+| Change | Component |
+|---|---|
+| updated | `jackson-databind` 2.15.2 → 2.17.2, plus `jackson-core` / `jackson-annotations` (transitive) |
+| added | `commons-io` 2.16.1 |
+| updated | `slf4j-api` 2.0.9 → 1.7.36 — removed as a direct dependency, but still pulled in transitively by `httpclient5` at an older version, so it is a (down)grade, not a removal |
+
+Revision 4 declares `slf4j-api` 1.7.36 directly (the version `httpclient5` already pulls in),
+giving a single `depth_changed` row (transitive → direct, version unchanged). In revision 3 the
+same component gets both `updated` and `depth_changed` rows (2.0.9 direct → 1.7.36 transitive).
+
+With `--boundary`, revision 1 → 3 gives 19 changes in one diff (the union of both steps,
+with intermediate versions collapsed).
+
+### License data caveats
+
+- `licenses[]` is the effective license list (declared + discovered, after corrections).
+  `declaredLicenses[]` and `discoveredLicenses[]` are also available.
+- FOSSA may have **no license data** for a component version (all license fields empty),
+  e.g. `akka-actor_2.13` 2.7.0, which is actually BSL-1.1. The diff reports this as a
+  license change to an empty list; treat empty as "unknown", not "unlicensed".
+
+### Component data source
+
+Probed against a sample project (spring-petclinic, one revision):
+
+- **CycloneDX download** returned 188 components, all with `purl`, but **no
+  `licenses` and no `version` field**, and only package-manager components
+  (non-package dependencies such as `git+...` were missing).
+- **`/v2/revisions/{loc}/dependencies`** returned all 222 dependencies with
+  `licenses[]`, `depth` and `locator`. `version` is often `null`; the version is
+  the part of the locator after `$` (e.g. `mvn+org.webjars.npm:bootstrap$5.3.8`).
+
+Decision: use the dependencies endpoint as the source of truth and derive the
+purl from the locator (`mvn+group:artifact$1.0` → `pkg:maven/group/artifact@1.0`).
