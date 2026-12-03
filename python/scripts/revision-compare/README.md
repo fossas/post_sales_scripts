@@ -39,17 +39,17 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects -
 
 # One project, one branch
 python3 revision_compare.py --start 2026-12-01 \
-  --project "custom+63813/revision-compare-sample" --branch main --html report.html
+  --project "custom+<orgId>/my-project" --branch main --html report.html
 
-# Projects whose title contains "scanoss", one summary diff per branch (state at start vs end)
-python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title scanoss --summary --markdown report.md
+# Projects whose title contains "petclinic", one summary diff per branch (state at start vs end)
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclinic --summary --markdown report.md
 ```
 
 | Option | Description |
 |---|---|
 | `--version` | Print the script version and exit. |
 | `--start` / `--end` | Date range on revision `createdAt`, as `YYYY-MM-DD` (UTC, `--end` inclusive) or ISO 8601. Both optional. |
-| `--project` | Project locator, e.g. `custom+63813/my-project`. Repeatable. |
+| `--project` | Project locator, e.g. `custom+<orgId>/my-project`. Repeatable. |
 | `--title` | Projects whose title contains this text. |
 | `--all-projects` | All projects in the organization. |
 | `--branch` | Only these branches. Repeatable. Default: all branches. |
@@ -155,11 +155,7 @@ git commit -am "test: change deps" && fossa analyze --branch main
 fossa analyze --branch main --revision "test-$(date +%s)"
 ```
 
-Verified against `custom+63813/git@github.com:scanoss/scanoss.java.git` (`master`, 2 revisions,
-19 → 23 dependencies, 4 additions detected).
-
-A dedicated local sample lives at `/Users/egans/Development/fossa/test_repos/revision-compare-sample`
-(FOSSA project `custom+63813/revision-compare-sample`, scanned with
+Verified against a sample Maven project (a local git repo with no remote, scanned with
 `fossa analyze --project revision-compare-sample --branch main`). Without a git remote the
 CLI uses a timestamp as the revision, so every scan is a new revision. Revision 2 changed
 the baseline as follows, and all change types were detected:
