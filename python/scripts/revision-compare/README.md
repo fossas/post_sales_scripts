@@ -61,7 +61,7 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclini
 | `--csv` | Write the changes as CSV (see [Output](#output)). |
 | `--html` | Also write a self-contained HTML report (see [Reports](#reports)). |
 | `--markdown` | Also write a Markdown report (see [Reports](#reports)). |
-| `--json-dir` | Also save each revision's raw dependency list as JSON. |
+| `--json-dir` | Also save each revision's raw dependency list as JSON (one file per revision, named after its locator plus a short hash). |
 
 ### Reports
 
@@ -141,7 +141,7 @@ Locators must be fully URL-encoded (`quote(locator, safe="")`).
 | Purpose | Endpoint | Notes |
 |---|---|---|
 | List projects | `GET /v2/projects?page&count` | Filters: `title`, `labels[]`, `teamId[]`, `lastRevisionWithin` (days) |
-| List revisions | `GET /projects/{projectLocator}/revisions` | Returns `{branch: {ref: [rev]}, tag: {ref: [rev]}}`; each revision has `locator`, `createdAt`, `revision_timestamp`, `resolved`, `source` |
+| List revisions | `GET /projects/{projectLocator}/revisions` | Returns `{branch: {ref: [rev]}, tag: {ref: [rev]}}`; each revision has `locator`, `createdAt`, `revision_timestamp`, `resolved`, `source`. Max 1000 per ref per request; the script pages with `offset`. |
 | Dependencies | `GET /v2/revisions/{revisionLocator}/dependencies?page&count` | Per dependency: `locator`, `title`, `version`, `licenses[]`, `depth`, `isUnknown`, `isIgnored` |
 | CycloneDX SBOM | `GET /v2/revisions/{revisionLocator}/attribution/download?format=CYCLONEDX_JSON` | Has `purl`, but see limitations below |
 

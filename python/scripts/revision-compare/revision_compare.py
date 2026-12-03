@@ -24,6 +24,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -186,18 +187,35 @@ def get_projects() -> List[Dict]:
         page += 1
 
 
+REVISIONS_PAGE = 1000  # the revisions endpoint's maximum count, applied per ref
+
+
 def get_revisions(project_locator: str) -> Dict[str, List[Dict]]:
-    """Revisions grouped per ref, sorted oldest → newest by createdAt. Keys are 'branch:<ref>' / 'tag:<ref>'."""
-    data = fossa_get(f"/projects/{enc(project_locator)}/revisions", {"count": 1000})
+    """Revisions grouped per ref, sorted oldest → newest by createdAt. Keys are 'branch:<ref>' / 'tag:<ref>'.
+
+    The endpoint returns at most REVISIONS_PAGE revisions per ref; `offset` pages further,
+    so keep fetching while any ref filled its page.
+    """
     kinds = ["branch", "tag"] if args.include_tags else ["branch"]
-    refs = {}
-    for kind in kinds:
-        for ref, revs in (data.get(kind) or {}).items():
-            if args.branch and ref not in args.branch:
-                continue
-            if revs:
-                refs[f"{kind}:{ref}"] = sorted(revs, key=lambda r: r.get("createdAt") or "")
-    return refs
+    merged: Dict[str, Dict[str, Dict]] = {}
+    offset = 0
+    while True:
+        data = fossa_get(f"/projects/{enc(project_locator)}/revisions",
+                         {"count": REVISIONS_PAGE, "offset": offset})
+        full_page = False
+        for kind in kinds:
+            for ref, revs in (data.get(kind) or {}).items():
+                if args.branch and ref not in args.branch:
+                    continue
+                full_page |= len(revs or []) >= REVISIONS_PAGE
+                bucket = merged.setdefault(f"{kind}:{ref}", {})
+                for r in revs or []:
+                    bucket[r["locator"]] = r
+        if not full_page:
+            break
+        offset += REVISIONS_PAGE
+    return {ref: sorted(revs.values(), key=lambda r: r.get("createdAt") or "")
+            for ref, revs in merged.items() if revs}
 
 
 def fetch_dependencies(revision_locator: str) -> Tuple[List[Dict], int]:
@@ -367,8 +385,8 @@ def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
     return {
         "version": __version__,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "start": args.start.strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
-        "end": args.end.strftime("%Y-%m-%d %H:%M UTC") if args.end else "(now)",
+        "start": args.start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
+        "end": args.end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if args.end else "(now)",
         "mode": "summary" if args.summary else "consecutive",
         "projects": len({c["project"] for c in comparisons}),
         "comparisons": len(comparisons),
@@ -750,7 +768,10 @@ def main(argv: Optional[List[str]] = None):
     if args.json_dir:
         os.makedirs(args.json_dir, exist_ok=True)
         for loc, deps in snapshots.items():
-            name = re.sub(r"[^A-Za-z0-9._-]+", "_", loc)[:200]
+            # The sanitized name alone can collide (e.g. "$release/1" vs "$release_1"),
+            # so suffix a short hash of the full locator.
+            digest = hashlib.sha256(loc.encode("utf-8")).hexdigest()[:10]
+            name = re.sub(r"[^A-Za-z0-9._-]+", "_", loc)[:180] + "-" + digest
             with open(os.path.join(args.json_dir, f"{name}.json"), "w", encoding="utf-8") as f:
                 json.dump(deps, f, indent=2)
 
