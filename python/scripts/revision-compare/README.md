@@ -61,7 +61,7 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclini
 | `--csv` | Write the changes as CSV (see [Output](#output)). |
 | `--html` | Also write a self-contained HTML report (see [Reports](#reports)). |
 | `--markdown` | Also write a Markdown report (see [Reports](#reports)). |
-| `--json-dir` | Also save each revision's raw dependency list as JSON (one file per revision, named after its locator plus a short hash). |
+| `--json-dir` | Also save the raw dependency list of each revision the run fetched and compared, as JSON (one file per revision, named after its locator plus a short hash). Revisions that were not compared get no snapshot, e.g. intermediate revisions with `--summary`. |
 
 ### Reports
 
