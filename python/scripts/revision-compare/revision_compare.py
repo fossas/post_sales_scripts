@@ -219,11 +219,11 @@ def get_dependencies(revision_locator: str, attempts: int = 3) -> Optional[List[
     revision, which would show up as components removed and then re-added. Short lists
     (fewer than the advertised total) are retried and then rejected, so the caller can
     skip the comparison instead of reporting phantom changes. An empty list with a total
-    of 0 is retried once, then accepted as a genuinely empty revision.
+    of 0 uses the full retry budget, then is accepted as a genuinely empty revision.
     """
     for attempt in range(1, attempts + 1):
         deps, total = fetch_dependencies(revision_locator)
-        if len(deps) >= total and (deps or attempt > 1):
+        if len(deps) >= total and (deps or attempt == attempts):
             return deps
         if attempt < attempts:
             time.sleep(2 * attempt)
@@ -694,17 +694,22 @@ def main(argv: Optional[List[str]] = None):
     comparisons: List[Dict] = []
     skipped: List[Dict] = []
 
-    def skip(project: str, ref: str, reason: str) -> None:
+    failures = 0
+
+    def skip(project: str, ref: str, reason: str, failure: bool = False) -> None:
+        nonlocal failures
+        failures += failure
         print(f"  ! {project} [{ref}]: {reason}", file=sys.stderr)
         skipped.append({"project": project, "branch": ref.removeprefix("branch:"), "reason": reason})
 
-    # One failing project or comparison is reported and skipped; results gathered so far
-    # are always written.
+    # One failing project or comparison is reported and skipped, and the results gathered
+    # so far are written. If nothing could be compared because of failures, no output is
+    # written (so existing reports are not replaced by empty ones) and the exit code is 1.
     for project in project_locators:
         try:
             refs = get_revisions(project)
         except (requests.RequestException, ValueError) as e:
-            skip(project, "*", f"could not list revisions ({e})")
+            skip(project, "*", f"could not list revisions ({e})", failure=True)
             continue
         for ref, revisions in refs.items():
             # Compare resolved revisions only, so a scan still being analyzed is bridged
@@ -714,15 +719,20 @@ def main(argv: Optional[List[str]] = None):
             if pending:
                 skip(project, ref, f"{len(pending)} unresolved revision(s) in range not compared: "
                      + ", ".join(short(r["locator"]) for r in pending))
+            before = [r for r in revisions if args.start and created_at(r) < args.start]
+            if before and not before[-1].get("resolved") and not args.no_baseline:
+                older = [r for r in before if r.get("resolved")]
+                fallback = f"using older {short(older[-1]['locator'])} as the baseline" if older else "no resolved baseline"
+                skip(project, ref, f"baseline {short(before[-1]['locator'])} before --start is unresolved; {fallback}")
             for old, new in pairs(resolved):
                 pair = f"{short(old['locator'])} → {short(new['locator'])}"
                 try:
                     old_deps, new_deps = deps_for(old), deps_for(new)
                 except (requests.RequestException, ValueError) as e:
-                    skip(project, ref, f"{pair}: could not fetch dependencies ({e})")
+                    skip(project, ref, f"{pair}: could not fetch dependencies ({e})", failure=True)
                     continue
                 if old_deps is None or new_deps is None:
-                    skip(project, ref, f"{pair}: FOSSA returned an incomplete dependency list")
+                    skip(project, ref, f"{pair}: FOSSA returned an incomplete dependency list", failure=True)
                     continue
                 context = {
                     "project": project,
@@ -736,6 +746,9 @@ def main(argv: Optional[List[str]] = None):
                 comparisons.append({**context, "rows": changes, "counts": counts(changes)})
                 rows += changes
                 print(f"{project} [{ref}] {pair}: {fmt_counts(counts(changes))}")
+
+    if failures and not comparisons:
+        sys.exit(f"\nNothing compared: {failures} failure(s), see warnings above. No output written.")
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:

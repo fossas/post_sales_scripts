@@ -11,7 +11,7 @@ within a date range, and report what was **added**, **removed**, **updated**
 
 ## Prerequisites
 
-- Python 3 with `requests` (see `python/requirements.txt`).
+- Python 3.9+ with `requests` (see `python/requirements.txt`).
 - A **full** FOSSA API token. Push-only tokens are rejected with
   `403 ForbiddenError (code 2005): "This request is not permitted using a push-only API Token"`.
   Create one under *Account Settings → Integrations → API* with "Push only" unchecked.
@@ -95,15 +95,18 @@ python3 revision_compare.py --start 2026-12-01 --all-projects \
 
 Unresolved revisions (still being analyzed) are left out and the chain bridges them: with
 revisions A, B (unresolved), C the comparison is A → C. Each one is listed in a warning and in
-the reports' *Not compared* section.
+the reports' *Not compared* section. The same applies to the baseline: if the last revision
+before `--start` is unresolved, the newest resolved revision before it becomes the baseline,
+and a *Not compared* entry says which one was used.
 
 The dependencies endpoint has been seen to transiently return an **empty list** for a
 resolved revision, which would show up as every component removed and then re-added.
 A list shorter than the advertised total is retried (3 attempts); if it stays incomplete, the
 comparisons with that revision are **skipped** rather than reported with phantom changes,
-and listed under *Not compared*. An empty list is retried once, then accepted as a genuinely
-empty revision. If one project or comparison fails (network error, API error), it is skipped
-the same way and the results gathered so far are still written.
+and listed under *Not compared*. An empty list is retried the same way, then accepted as a
+genuinely empty revision. If one project or comparison fails (network error, API error), it is skipped
+the same way and the results gathered so far are still written. If failures leave nothing
+to compare, no output file is written (existing reports are kept) and the script exits 1.
 
 A package installed in several versions at once (e.g. npm resolving it through different
 dependency paths) is compared version by version: versions that appear or disappear are
