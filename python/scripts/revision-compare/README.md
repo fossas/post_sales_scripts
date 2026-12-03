@@ -19,6 +19,7 @@ within a date range, and report what was **added**, **removed**, **updated**
   falls back to a `.env` file next to the script (ignored by git):
 
   ```bash
+  cd python/scripts/revision-compare
   echo 'FOSSA_API_KEY=your-token' > .env
   chmod 600 .env
   ```
@@ -92,12 +93,21 @@ python3 revision_compare.py --start 2026-12-01 --all-projects \
    match components by locator without version, and write one CSV row per change.
    A component with several kinds of change (e.g. version and depth) gets one row per kind.
 
-Unresolved revisions (still being analyzed) are skipped with a warning.
+Unresolved revisions (still being analyzed) are left out and the chain bridges them: with
+revisions A, B (unresolved), C the comparison is A → C. Each one is listed in a warning and in
+the reports' *Not compared* section.
 
 The dependencies endpoint has been seen to transiently return an **empty list** for a
 resolved revision, which would show up as every component removed and then re-added.
-Empty or incomplete responses are retried (3 attempts); if the problem persists, a
-warning names the revision so its changes can be treated with caution.
+A list shorter than the advertised total is retried (3 attempts); if it stays incomplete, the
+comparisons with that revision are **skipped** rather than reported with phantom changes,
+and listed under *Not compared*. An empty list is retried once, then accepted as a genuinely
+empty revision. If one project or comparison fails (network error, API error), it is skipped
+the same way and the results gathered so far are still written.
+
+A package installed in several versions at once (e.g. npm resolving it through different
+dependency paths) is compared version by version: versions that appear or disappear are
+`added` / `removed` rows, rather than one `updated` row.
 
 ### Output
 
@@ -110,6 +120,7 @@ warning names the revision so its changes can be treated with caution.
 | `purl` | Package URL derived from the locator (new version; old version for `removed`) |
 | `package` | Locator without version, e.g. `mvn+org.apache.commons:commons-lang3` |
 | `from_version`, `to_version` | Empty for `added` / `removed` respectively |
+| *(CSV only)* | A cell starting with `=`, `+`, `-`, `@`, tab or CR gets a leading `'` so spreadsheet apps don't evaluate it as a formula (e.g. an npm name like `@scope/pkg` shows as `'@scope/pkg`). |
 | `from_licenses`, `to_licenses` | `;`-separated SPDX ids; `unknown` when FOSSA has no license data |
 | `from_depth`, `to_depth` | `direct` or `transitive`; empty for `added` / `removed` respectively. A component can move between them, e.g. dropped as a direct dependency but still pulled in transitively |
 

@@ -50,6 +50,13 @@ CSV_FIELDS = [
 ]
 UNKNOWN_LICENSE = "unknown"
 
+
+def csv_safe(value):
+    """Stop spreadsheet apps evaluating API-supplied text (e.g. a branch named '=cmd') as a formula."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
 # ============================================================
 # CLI
 # ============================================================
@@ -67,47 +74,55 @@ def parse_date(value: str, end_of_day: bool = False) -> datetime:
         raise argparse.ArgumentTypeError(f"invalid date: {value!r} (use YYYY-MM-DD or ISO 8601)")
 
 
-parser = argparse.ArgumentParser(description="Report component changes between FOSSA project revisions in a date range.")
-parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-parser.add_argument("--start", type=parse_date,
-                    help="Only revisions created on/after this date (YYYY-MM-DD or ISO 8601, UTC). Default: no lower bound.")
-parser.add_argument("--end", type=lambda v: parse_date(v, end_of_day=True),
-                    help="Only revisions created on/before this date (inclusive). Default: now.")
-parser.add_argument("--project", action="append", default=[],
-                    help="Project locator, e.g. 'custom+12345/my-project'. Repeatable.")
-parser.add_argument("--title", help="Projects whose title contains this text.")
-parser.add_argument("--all-projects", action="store_true", help="All projects in the organization.")
-parser.add_argument("--branch", action="append", default=[],
-                    help="Only these branches. Repeatable. Default: all branches.")
-parser.add_argument("--include-tags", action="store_true", help="Also compare revisions on tags.")
-parser.add_argument("--summary", "--boundary", dest="summary", action="store_true",
-                    help="One diff per branch: the state at --start (baseline) vs the last revision in range, "
-                         "instead of consecutive pairs. --boundary is an alias.")
-parser.add_argument("--no-baseline", action="store_true",
-                    help="Do not compare the first revision in range with the last revision before --start.")
-parser.add_argument("--include-unchanged", action="store_true",
-                    help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
-parser.add_argument("--csv", help="Write the changes as CSV here.")
-parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
-parser.add_argument("--html", help="Also write a self-contained, filterable HTML report here.")
-parser.add_argument("--markdown", help="Also write a Markdown report here.")
-if len(sys.argv) == 1:
-    parser.print_help()
-    sys.stdout.flush()
-    print("\nerror: specify --project, --title or --all-projects", file=sys.stderr)
-    sys.exit(2)
-args = parser.parse_args()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Report component changes between FOSSA project revisions in a date range.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--start", type=parse_date,
+                        help="Only revisions created on/after this date (YYYY-MM-DD or ISO 8601, UTC). Default: no lower bound.")
+    parser.add_argument("--end", type=lambda v: parse_date(v, end_of_day=True),
+                        help="Only revisions created on/before this date (inclusive). Default: now.")
+    parser.add_argument("--project", action="append", default=[],
+                        help="Project locator, e.g. 'custom+12345/my-project'. Repeatable.")
+    parser.add_argument("--title", help="Projects whose title contains this text.")
+    parser.add_argument("--all-projects", action="store_true", help="All projects in the organization.")
+    parser.add_argument("--branch", action="append", default=[],
+                        help="Only these branches. Repeatable. Default: all branches.")
+    parser.add_argument("--include-tags", action="store_true", help="Also compare revisions on tags.")
+    parser.add_argument("--summary", "--boundary", dest="summary", action="store_true",
+                        help="One diff per branch: the state at --start (baseline) vs the last revision in range, "
+                             "instead of consecutive pairs. --boundary is an alias.")
+    parser.add_argument("--no-baseline", action="store_true",
+                        help="Do not compare the first revision in range with the last revision before --start.")
+    parser.add_argument("--include-unchanged", action="store_true",
+                        help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
+    parser.add_argument("--csv", help="Write the changes as CSV here.")
+    parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
+    parser.add_argument("--html", help="Also write a self-contained, filterable HTML report here.")
+    parser.add_argument("--markdown", help="Also write a Markdown report here.")
+    return parser
 
-scopes = sum([bool(args.project), bool(args.title), args.all_projects])
-if scopes == 0:
-    parser.error("specify --project, --title or --all-projects")
-if scopes > 1:
-    parser.error("--project, --title and --all-projects are mutually exclusive")
-if not (args.csv or args.html or args.markdown):
-    parser.error("specify at least one output: --csv, --html or --markdown")
 
-if args.start and args.end and args.start > args.end:
-    parser.error("--start must be before --end")
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = build_parser()
+    if not argv:
+        parser.print_help()
+        sys.stdout.flush()
+        parser.exit(2, "\nerror: specify --project, --title or --all-projects\n")
+    parsed = parser.parse_args(argv)
+    scopes = sum([bool(parsed.project), bool(parsed.title), parsed.all_projects])
+    if scopes == 0:
+        parser.error("specify --project, --title or --all-projects")
+    if scopes > 1:
+        parser.error("--project, --title and --all-projects are mutually exclusive")
+    if not (parsed.csv or parsed.html or parsed.markdown):
+        parser.error("specify at least one output: --csv, --html or --markdown")
+    if parsed.start and parsed.end and parsed.start > parsed.end:
+        parser.error("--start must be before --end")
+    return parsed
+
+
+# Parsed options; set by main(), read by the helpers below.
+args: argparse.Namespace = argparse.Namespace()
 
 # ============================================================
 # HTTP session with retries (429 / 5xx) — GET only
@@ -197,23 +212,24 @@ def fetch_dependencies(revision_locator: str) -> Tuple[List[Dict], int]:
         page += 1
 
 
-def get_dependencies(revision_locator: str, attempts: int = 3) -> List[Dict]:
-    """Dependencies of a revision.
+def get_dependencies(revision_locator: str, attempts: int = 3) -> Optional[List[Dict]]:
+    """Dependencies of a revision, or None when FOSSA keeps returning an incomplete list.
 
-    The API has been seen to transiently return an empty list for a resolved revision,
-    which would show up as every component removed and then re-added. Retry empty or
-    incomplete responses, and warn if it persists.
+    The API has been seen to transiently return an empty or short list for a resolved
+    revision, which would show up as components removed and then re-added. Short lists
+    (fewer than the advertised total) are retried and then rejected, so the caller can
+    skip the comparison instead of reporting phantom changes. An empty list with a total
+    of 0 is retried once, then accepted as a genuinely empty revision.
     """
     for attempt in range(1, attempts + 1):
         deps, total = fetch_dependencies(revision_locator)
-        if deps and len(deps) >= total:
+        if len(deps) >= total and (deps or attempt > 1):
             return deps
         if attempt < attempts:
             time.sleep(2 * attempt)
-    problem = "no dependencies" if not deps else f"{len(deps)} of {total} dependencies"
-    print(f"  ! {revision_locator}: FOSSA returned {problem} after {attempts} attempts; "
-          f"changes involving this revision may be wrong", file=sys.stderr)
-    return deps
+    print(f"  ! {revision_locator}: FOSSA returned {len(deps)} of {total} dependencies after "
+          f"{attempts} attempts; skipping comparisons with this revision", file=sys.stderr)
+    return None
 
 
 def created_at(revision: Dict) -> datetime:
@@ -264,9 +280,17 @@ def to_purl(locator: str) -> str:
 # ============================================================
 
 
-def index(deps: Iterable[Dict]) -> Dict[str, Dict]:
-    """Key each dependency by its locator without the version."""
-    return {split_locator(d["locator"])[0] + "+" + split_locator(d["locator"])[1]: d for d in deps}
+def index(deps: Iterable[Dict]) -> Dict[str, Dict[str, Dict]]:
+    """Key each dependency by its locator without the version, then by version.
+
+    A package can be present in several versions at once (e.g. npm resolving it through
+    different dependency paths), so every version is kept.
+    """
+    out: Dict[str, Dict[str, Dict]] = {}
+    for d in deps:
+        fetcher, package, version = split_locator(d["locator"])
+        out.setdefault(f"{fetcher}+{package}", {})[version] = d
+    return out
 
 
 def licenses(dep: Optional[Dict]) -> str:
@@ -281,40 +305,52 @@ def depth(dep: Optional[Dict]) -> str:
     return "direct" if dep.get("depth") == 1 else "transitive"
 
 
-def diff(old: Dict[str, Dict], new: Dict[str, Dict]) -> List[Dict]:
+def compare(key: str, a: Optional[Dict], b: Optional[Dict]) -> List[Dict]:
+    """Change rows for one component between two revisions (a: old, b: new)."""
+    a_ver = split_locator(a["locator"])[2] if a else ""
+    b_ver = split_locator(b["locator"])[2] if b else ""
+    changes = []
+    if a is None:
+        changes.append("added")
+    elif b is None:
+        changes.append("removed")
+    else:
+        if a_ver != b_ver:
+            changes.append("updated")
+        if licenses(a) != licenses(b):
+            changes.append("license_changed")
+        if depth(a) != depth(b):
+            changes.append("depth_changed")
+        if not changes and args.include_unchanged:
+            changes.append("unchanged")
+    current = b or a
+    return [{
+        "change": change,
+        "name": current.get("title") or split_locator(current["locator"])[1],
+        "purl": to_purl(current["locator"]),
+        "package": key,
+        "from_version": a_ver,
+        "to_version": b_ver,
+        "from_licenses": licenses(a),
+        "to_licenses": licenses(b),
+        "from_depth": depth(a),
+        "to_depth": depth(b),
+    } for change in changes]
+
+
+def diff(old: Dict[str, Dict[str, Dict]], new: Dict[str, Dict[str, Dict]]) -> List[Dict]:
     rows = []
     for key in sorted(old.keys() | new.keys()):
-        a, b = old.get(key), new.get(key)
-        a_ver = split_locator(a["locator"])[2] if a else ""
-        b_ver = split_locator(b["locator"])[2] if b else ""
-        changes = []
-        if a is None:
-            changes.append("added")
-        elif b is None:
-            changes.append("removed")
+        a_versions, b_versions = old.get(key, {}), new.get(key, {})
+        if len(a_versions) <= 1 and len(b_versions) <= 1:
+            # The usual case: one version on each side, so a version change is an update.
+            a = next(iter(a_versions.values()), None)
+            b = next(iter(b_versions.values()), None)
+            rows += compare(key, a, b)
         else:
-            if a_ver != b_ver:
-                changes.append("updated")
-            if licenses(a) != licenses(b):
-                changes.append("license_changed")
-            if depth(a) != depth(b):
-                changes.append("depth_changed")
-            if not changes and args.include_unchanged:
-                changes.append("unchanged")
-        current = b or a
-        for change in changes:
-            rows.append({
-                "change": change,
-                "name": current.get("title") or split_locator(current["locator"])[1],
-                "purl": to_purl(current["locator"]),
-                "package": key,
-                "from_version": a_ver,
-                "to_version": b_ver,
-                "from_licenses": licenses(a),
-                "to_licenses": licenses(b),
-                "from_depth": depth(a),
-                "to_depth": depth(b),
-            })
+            # Several versions installed side by side: match them version by version.
+            for version in sorted(a_versions.keys() | b_versions.keys()):
+                rows += compare(key, a_versions.get(version), b_versions.get(version))
     return rows
 
 # ============================================================
@@ -362,7 +398,7 @@ def md_from_to(a: str, b: str) -> str:
     return (a or "—") if a == b else f"{a or '—'} → {b or '—'}"
 
 
-def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict]) -> None:
+def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped: List[Dict]) -> None:
     meta = report_meta(comparisons, rows)
     out = [
         "# Revision component changes",
@@ -377,6 +413,12 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict]) -> None
         *[f"| {k} | {v} |" for k, v in meta["totals"].items()],
         "",
     ]
+    if skipped:
+        out += ["## Not compared", "",
+                "These were skipped, so the changes below may be incomplete.", "",
+                "| Project | Branch | Reason |", "|---|---|---|"]
+        out += [f"| {md_cell(x['project'])} | {md_cell(x['branch'])} | {md_cell(x['reason'])} |" for x in skipped]
+        out.append("")
     lic = [r for r in rows if r["change"] == "license_changed"]
     if lic:
         out += ["## License changes", "",
@@ -482,6 +524,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <h1>Revision component changes</h1>
 <div class="meta" id="meta"></div>
 <div class="cards" id="cards"></div>
+<div id="skipped"></div>
 <div id="license"></div>
 <div class="filters">
   <select id="f-project" aria-label="Project"><option value="">All projects</option></select>
@@ -506,6 +549,13 @@ document.getElementById("meta").textContent =
 document.getElementById("cards").innerHTML = Object.entries(m.totals)
   .map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("");
 
+if (DATA.skipped.length) {
+  document.getElementById("skipped").innerHTML = `<h2>Not compared</h2>
+    <p class="meta">These were skipped, so the changes below may be incomplete.</p><div class="scroll"><table>
+    <tr><th>Project</th><th>Branch</th><th>Reason</th></tr>
+    ${DATA.skipped.map(x => `<tr><td>${esc(x.project)}</td><td>${esc(x.branch)}</td><td>${esc(x.reason)}</td></tr>`).join("")}
+  </table></div>`;
+}
 const licRows = DATA.comparisons.flatMap(c => c.rows.filter(r => r.change === "license_changed"));
 if (licRows.length) {
   document.getElementById("license").innerHTML = `<h2>License changes</h2><div class="scroll"><table>
@@ -570,9 +620,10 @@ render();
 """
 
 
-def write_html(path: str, comparisons: List[Dict], rows: List[Dict]) -> None:
+def write_html(path: str, comparisons: List[Dict], rows: List[Dict], skipped: List[Dict]) -> None:
     data = {
         "meta": report_meta(comparisons, rows),
+        "skipped": skipped,
         "comparisons": [{**{k: v for k, v in c.items() if k != "counts"}, "summary": fmt_counts(c["counts"])}
                         for c in comparisons],
     }
@@ -609,7 +660,9 @@ def short(revision_locator: str) -> str:
     return revision_locator.rpartition("$")[2]
 
 
-def main():
+def main(argv: Optional[List[str]] = None):
+    global args
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     _session.headers["Authorization"] = f"Bearer {load_api_key()}"
 
     if args.project:
@@ -623,14 +676,15 @@ def main():
     if args.json_dir:
         os.makedirs(args.json_dir, exist_ok=True)
 
-    dep_cache: Dict[str, Dict[str, Dict]] = {}
+    dep_cache: Dict[str, Optional[Dict[str, Dict[str, Dict]]]] = {}
 
-    def deps_for(revision: Dict) -> Dict[str, Dict]:
+    def deps_for(revision: Dict) -> Optional[Dict[str, Dict[str, Dict]]]:
+        """Indexed dependencies of a revision (cached), or None when FOSSA's list is incomplete."""
         loc = revision["locator"]
         if loc not in dep_cache:
             deps = get_dependencies(loc)
-            dep_cache[loc] = index(deps)
-            if args.json_dir:
+            dep_cache[loc] = None if deps is None else index(deps)
+            if deps is not None and args.json_dir:
                 name = re.sub(r"[^A-Za-z0-9._-]+", "_", loc)[:200]
                 with open(os.path.join(args.json_dir, f"{name}.json"), "w", encoding="utf-8") as f:
                     json.dump(deps, f, indent=2)
@@ -638,16 +692,37 @@ def main():
 
     rows: List[Dict] = []
     comparisons: List[Dict] = []
+    skipped: List[Dict] = []
+
+    def skip(project: str, ref: str, reason: str) -> None:
+        print(f"  ! {project} [{ref}]: {reason}", file=sys.stderr)
+        skipped.append({"project": project, "branch": ref.removeprefix("branch:"), "reason": reason})
+
+    # One failing project or comparison is reported and skipped; results gathered so far
+    # are always written.
     for project in project_locators:
         try:
             refs = get_revisions(project)
-        except requests.HTTPError as e:
-            print(f"  ! {project}: could not list revisions ({e})", file=sys.stderr)
+        except (requests.RequestException, ValueError) as e:
+            skip(project, "*", f"could not list revisions ({e})")
             continue
         for ref, revisions in refs.items():
-            for old, new in pairs(revisions):
-                if not old.get("resolved") or not new.get("resolved"):
-                    print(f"  ! {project} {ref}: skipping unresolved revision(s)", file=sys.stderr)
+            # Compare resolved revisions only, so a scan still being analyzed is bridged
+            # rather than dropping the comparisons on either side of it.
+            resolved = [r for r in revisions if r.get("resolved")]
+            pending = [r for r in revisions if not r.get("resolved") and in_range(r)]
+            if pending:
+                skip(project, ref, f"{len(pending)} unresolved revision(s) in range not compared: "
+                     + ", ".join(short(r["locator"]) for r in pending))
+            for old, new in pairs(resolved):
+                pair = f"{short(old['locator'])} → {short(new['locator'])}"
+                try:
+                    old_deps, new_deps = deps_for(old), deps_for(new)
+                except (requests.RequestException, ValueError) as e:
+                    skip(project, ref, f"{pair}: could not fetch dependencies ({e})")
+                    continue
+                if old_deps is None or new_deps is None:
+                    skip(project, ref, f"{pair}: FOSSA returned an incomplete dependency list")
                     continue
                 context = {
                     "project": project,
@@ -657,30 +732,30 @@ def main():
                     "from_date": old["createdAt"],
                     "to_date": new["createdAt"],
                 }
-                changes = [{**context, **row} for row in diff(deps_for(old), deps_for(new))]
+                changes = [{**context, **row} for row in diff(old_deps, new_deps)]
                 comparisons.append({**context, "rows": changes, "counts": counts(changes)})
                 rows += changes
-                print(f"{project} [{ref}] {short(old['locator'])} → {short(new['locator'])}: "
-                      f"{fmt_counts(counts(changes))}")
+                print(f"{project} [{ref}] {pair}: {fmt_counts(counts(changes))}")
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows({k: csv_safe(v) for k, v in row.items() if k in CSV_FIELDS} for row in rows)
 
     totals = {}
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(totals.items())) or "no changes"
-    print(f"\n{len(comparisons)} comparison(s), {len(rows)} row(s): {summary}")
+    print(f"\n{len(comparisons)} comparison(s), {len(rows)} row(s): {summary}"
+          + (f", {len(skipped)} skipped (see warnings)" if skipped else ""))
     if args.csv:
         print(f"Wrote {args.csv}")
     if args.markdown:
-        write_markdown(args.markdown, comparisons, rows)
+        write_markdown(args.markdown, comparisons, rows, skipped)
         print(f"Wrote {args.markdown}")
     if args.html:
-        write_html(args.html, comparisons, rows)
+        write_html(args.html, comparisons, rows, skipped)
         print(f"Wrote {args.html}")
 
 
