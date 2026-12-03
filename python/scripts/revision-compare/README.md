@@ -22,11 +22,14 @@ within a date range, and report what was **added**, **removed**, **updated**
 
 ## Usage
 
+A project scope is required: exactly one of `--project`, `--title` or `--all-projects`.
+Running the script with no options prints the help and exits.
+
 ```bash
 cd python/scripts/revision-compare
 
 # All projects, all branches, revisions created in December 2026
-python3 revision_compare.py --start 2026-12-01 --end 2026-12-31
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects
 
 # One project, one branch
 python3 revision_compare.py --start 2026-12-01 \
@@ -39,8 +42,9 @@ python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
 | Option | Description |
 |---|---|
 | `--start` / `--end` | Date range on revision `createdAt`, as `YYYY-MM-DD` (UTC, `--end` inclusive) or ISO 8601. Both optional. |
-| `--project` | Project locator, e.g. `custom+63813/my-project`. Repeatable. Default: all projects in the org. |
-| `--title` | Only projects whose title contains this text. |
+| `--project` | Project locator, e.g. `custom+63813/my-project`. Repeatable. |
+| `--title` | Projects whose title contains this text. |
+| `--all-projects` | All projects in the organization. |
 | `--branch` | Only these branches. Repeatable. Default: all branches. |
 | `--include-tags` | Also compare revisions on tags (branches only by default). |
 | `--boundary` | One diff per branch, baseline vs last revision in range, instead of consecutive pairs. |
@@ -51,7 +55,7 @@ python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
 
 ### How it works
 
-1. Select projects (`--project`, or `GET /v2/projects`, optionally filtered by `--title`).
+1. Select projects (`--project`, or `GET /v2/projects` for `--title` / `--all-projects`).
 2. List each project's revisions per branch (`GET /projects/{locator}/revisions`).
 3. Keep revisions whose `createdAt` falls within `--start` / `--end`
    (the API has no date filter, so this is done client-side).

@@ -7,7 +7,8 @@
 #     - or put FOSSA_API_KEY=<fossa api key> in a .env file next to this script
 #
 #   - Run the script:
-#     - python3 revision_compare.py --start 2026-12-01 --end 2026-12-31
+#     - python3 revision_compare.py                                   # shows help; a project scope is required
+#     - python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects
 #     - python3 revision_compare.py --start 2026-12-01 --project "custom+12345/my-project"
 #     - python3 revision_compare.py --start 2026-12-01 --title petclinic --branch main
 #     - python3 revision_compare.py --start 2026-12-01 --boundary   # one diff per branch: baseline vs latest
@@ -69,8 +70,9 @@ parser.add_argument("--start", type=parse_date,
 parser.add_argument("--end", type=lambda v: parse_date(v, end_of_day=True),
                     help="Only revisions created on/before this date (inclusive). Default: now.")
 parser.add_argument("--project", action="append", default=[],
-                    help="Project locator, e.g. 'custom+12345/my-project'. Repeatable. Default: all projects.")
-parser.add_argument("--title", help="Only projects whose title contains this text.")
+                    help="Project locator, e.g. 'custom+12345/my-project'. Repeatable.")
+parser.add_argument("--title", help="Projects whose title contains this text.")
+parser.add_argument("--all-projects", action="store_true", help="All projects in the organization.")
 parser.add_argument("--branch", action="append", default=[],
                     help="Only these branches. Repeatable. Default: all branches.")
 parser.add_argument("--include-tags", action="store_true", help="Also compare revisions on tags.")
@@ -82,7 +84,18 @@ parser.add_argument("--include-unchanged", action="store_true",
                     help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
 parser.add_argument("--csv", default="./revision_compare_results.csv", help="Output CSV path.")
 parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
+if len(sys.argv) == 1:
+    parser.print_help()
+    sys.stdout.flush()
+    print("\nerror: specify --project, --title or --all-projects", file=sys.stderr)
+    sys.exit(2)
 args = parser.parse_args()
+
+scopes = sum([bool(args.project), bool(args.title), args.all_projects])
+if scopes == 0:
+    parser.error("specify --project, --title or --all-projects")
+if scopes > 1:
+    parser.error("--project, --title and --all-projects are mutually exclusive")
 
 if args.start and args.end and args.start > args.end:
     parser.error("--start must be before --end")
