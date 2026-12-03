@@ -84,6 +84,8 @@ parser.add_argument("--include-unchanged", action="store_true",
                     help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
 parser.add_argument("--csv", default="./revision_compare_results.csv", help="Output CSV path.")
 parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
+parser.add_argument("--html", help="Also write a self-contained, filterable HTML report here.")
+parser.add_argument("--markdown", help="Also write a Markdown report here.")
 if len(sys.argv) == 1:
     parser.print_help()
     sys.stdout.flush()
@@ -134,6 +136,8 @@ def fossa_get(path: str, params: Optional[Dict] = None) -> Dict:
     resp = _session.get(f"{FOSSA_API}{path}", params=params, timeout=120)
     if resp.status_code == 403 and "push-only" in resp.text:
         sys.exit("FOSSA rejected the token: it is push-only. Create a full API token (Push only unchecked).")
+    if resp.status_code == 401:
+        sys.exit("FOSSA rejected the token (401 Unauthorized). Check FOSSA_API_KEY.")
     resp.raise_for_status()
     return resp.json()
 
@@ -287,6 +291,269 @@ def diff(old: Dict[str, Dict], new: Dict[str, Dict]) -> List[Dict]:
     return rows
 
 # ============================================================
+# Reports (HTML / Markdown)
+# ============================================================
+
+CHANGE_ORDER = ["license_changed", "added", "removed", "updated", "depth_changed", "unchanged"]
+
+
+def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
+    totals = {c: 0 for c in CHANGE_ORDER}
+    for row in rows:
+        totals[row["change"]] = totals.get(row["change"], 0) + 1
+    return {
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "start": args.start.strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
+        "end": args.end.strftime("%Y-%m-%d %H:%M UTC") if args.end else "(now)",
+        "mode": "boundary" if args.boundary else "consecutive",
+        "projects": len({c["project"] for c in comparisons}),
+        "comparisons": len(comparisons),
+        "totals": {k: v for k, v in totals.items() if v or k != "unchanged"},
+    }
+
+
+def counts(rows: List[Dict]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for row in rows:
+        out[row["change"]] = out.get(row["change"], 0) + 1
+    return out
+
+
+def fmt_counts(c: Dict[str, int]) -> str:
+    sym = {"added": "+", "removed": "−", "updated": "~", "license_changed": "L", "depth_changed": "D"}
+    parts = [f"{sym[k]}{c[k]}" for k in sym if c.get(k)]
+    return " ".join(parts) or "no changes"
+
+
+def md_cell(value: str) -> str:
+    return (value or "").replace("|", "\\|").replace("\n", " ")
+
+
+def md_from_to(a: str, b: str) -> str:
+    a, b = md_cell(a).replace(";", ", "), md_cell(b).replace(";", ", ")
+    return (a or "—") if a == b else f"{a or '—'} → {b or '—'}"
+
+
+def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict]) -> None:
+    meta = report_meta(comparisons, rows)
+    out = [
+        "# Revision component changes",
+        "",
+        f"- **Range:** {meta['start']} → {meta['end']}",
+        f"- **Mode:** {meta['mode']}",
+        f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
+        f"- **Generated:** {meta['generated']}",
+        "",
+        "| Change | Count |",
+        "|---|---:|",
+        *[f"| {k} | {v} |" for k, v in meta["totals"].items()],
+        "",
+    ]
+    lic = [r for r in rows if r["change"] == "license_changed"]
+    if lic:
+        out += ["## License changes", "",
+                "| Project | Branch | Component | Version | Licenses |", "|---|---|---|---|---|"]
+        out += [f"| {md_cell(r['project'])} | {md_cell(r['branch'])} | {md_cell(r['name'])} | "
+                f"{md_from_to(r['from_version'], r['to_version'])} | {md_from_to(r['from_licenses'], r['to_licenses'])} |"
+                for r in lic]
+        out.append("")
+
+    by_ref: Dict[Tuple[str, str], List[Dict]] = {}
+    for c in comparisons:
+        by_ref.setdefault((c["project"], c["branch"]), []).append(c)
+    for (project, branch), comps in by_ref.items():
+        out += [f"## {md_cell(project)} — `{branch}`", ""]
+        out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}" for c in comps]
+        out.append("")
+        for c in comps:
+            changed = [r for r in c["rows"] if r["change"] != "unchanged"]
+            if not changed:
+                continue
+            out += [f"### `{short(c['from_revision'])}` → `{short(c['to_revision'])}`", "",
+                    "| Change | Component | purl | Version | Licenses | Depth |", "|---|---|---|---|---|---|"]
+            for r in changed:
+                out.append(
+                    f"| {r['change']} | {md_cell(r['name'])} | `{md_cell(r['purl'])}` | "
+                    f"{md_from_to(r['from_version'], r['to_version'])} | "
+                    f"{md_from_to(r['from_licenses'], r['to_licenses'])} | "
+                    f"{md_from_to(r['from_depth'], r['to_depth'])} |")
+            unchanged = len(c["rows"]) - len(changed)
+            if unchanged:
+                out.append(f"\n_{unchanged} unchanged component(s) omitted._")
+            out.append("")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+
+
+HTML_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Revision component changes</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de; --panel: #f6f8fa;
+  --added: #1a7f37; --added-bg: #dafbe1; --removed: #cf222e; --removed-bg: #ffebe9;
+  --updated: #9a6700; --updated-bg: #fff8c5; --license: #8250df; --license-bg: #fbefff;
+  --depth: #0969da; --depth-bg: #ddf4ff; --unchanged: #656d76; --unchanged-bg: #f6f8fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --border: #30363d; --panel: #161b22;
+    --added: #3fb950; --added-bg: #12261e; --removed: #f85149; --removed-bg: #2d1214;
+    --updated: #d29922; --updated-bg: #2b2111; --license: #bc8cff; --license-bg: #231a35;
+    --depth: #58a6ff; --depth-bg: #0c2341; --unchanged: #8d96a0; --unchanged-bg: #161b22;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 24px; margin: 0 0 4px; }
+h2 { font-size: 18px; margin: 32px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.meta { color: var(--muted); margin-bottom: 20px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--panel); }
+.card .n { font-size: 24px; font-weight: 600; }
+.card .l { color: var(--muted); font-size: 12px; }
+.filters { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 12px 0;
+  border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 20px; }
+.filters select, .filters input[type=search] { background: var(--panel); color: var(--fg);
+  border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: inherit; max-width: 100%; }
+.filters label { white-space: nowrap; }
+.filters input[type=search] { flex: 1 1 220px; }
+.timeline { color: var(--muted); margin: 4px 0 8px; }
+details { border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; background: var(--bg); }
+summary { cursor: pointer; padding: 8px 12px; background: var(--panel); border-radius: 8px; }
+details[open] summary { border-bottom: 1px solid var(--border); border-radius: 8px 8px 0 0; }
+.scroll { overflow-x: auto; }
+table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; white-space: nowrap; }
+td.purl { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.added { color: var(--added); background: var(--added-bg); }
+.removed { color: var(--removed); background: var(--removed-bg); }
+.updated { color: var(--updated); background: var(--updated-bg); }
+.license_changed { color: var(--license); background: var(--license-bg); }
+.depth_changed { color: var(--depth); background: var(--depth-bg); }
+.unchanged { color: var(--unchanged); background: var(--unchanged-bg); }
+.arrow { color: var(--muted); }
+.empty { color: var(--muted); padding: 12px; }
+@media print {
+  .filters { display: none; }
+  details { break-inside: avoid; }
+  details > summary { list-style: none; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>Revision component changes</h1>
+<div class="meta" id="meta"></div>
+<div class="cards" id="cards"></div>
+<div id="license"></div>
+<div class="filters">
+  <select id="f-project" aria-label="Project"><option value="">All projects</option></select>
+  <span id="f-changes"></span>
+  <input type="search" id="f-search" placeholder="Search component or purl">
+</div>
+<div id="groups"></div>
+</main>
+<script>
+const DATA = __DATA__;
+const LABELS = {added: "added", removed: "removed", updated: "updated", license_changed: "license changed",
+  depth_changed: "depth changed", unchanged: "unchanged"};
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
+const short = loc => loc.slice(loc.lastIndexOf("$") + 1);
+const lic = s => (s || "").split(";").join(", ");
+const fromTo = (a, b) => a === b ? esc(a || "—") : `${esc(a || "—")} <span class="arrow">→</span> ${esc(b || "—")}`;
+const badge = c => `<span class="badge ${c}">${LABELS[c] || c}</span>`;
+const m = DATA.meta;
+
+document.getElementById("meta").textContent =
+  `${m.start} → ${m.end} · ${m.mode} comparisons · ${m.projects} project(s), ${m.comparisons} comparison(s) · generated ${m.generated}`;
+document.getElementById("cards").innerHTML = Object.entries(m.totals)
+  .map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("");
+
+const licRows = DATA.comparisons.flatMap(c => c.rows.filter(r => r.change === "license_changed"));
+if (licRows.length) {
+  document.getElementById("license").innerHTML = `<h2>License changes</h2><div class="scroll"><table>
+    <tr><th>Project</th><th>Branch</th><th>Component</th><th>Version</th><th>Licenses</th></tr>
+    ${licRows.map(r => `<tr><td>${esc(r.project)}</td><td>${esc(r.branch)}</td><td>${esc(r.name)}</td>
+      <td>${fromTo(r.from_version, r.to_version)}</td><td>${fromTo(lic(r.from_licenses), lic(r.to_licenses))}</td></tr>`).join("")}
+  </table></div>`;
+}
+
+const projects = [...new Set(DATA.comparisons.map(c => c.project))];
+const fProject = document.getElementById("f-project");
+projects.forEach(p => fProject.insertAdjacentHTML("beforeend", `<option>${esc(p)}</option>`));
+const changeTypes = Object.keys(m.totals).filter(k => m.totals[k]);
+document.getElementById("f-changes").innerHTML = changeTypes.map(k =>
+  `<label><input type="checkbox" value="${k}" ${k === "unchanged" ? "" : "checked"}> ${badge(k)}</label>`).join(" ");
+
+const COLS = [["change", "Change"], ["name", "Component"], ["purl", "purl"], ["from_version", "Version"],
+  ["from_licenses", "Licenses"], ["from_depth", "Depth"]];
+let sortKey = null, sortDir = 1;
+
+function render() {
+  const project = fProject.value;
+  const types = new Set([...document.querySelectorAll("#f-changes input:checked")].map(i => i.value));
+  const q = document.getElementById("f-search").value.trim().toLowerCase();
+  const keep = r => types.has(r.change) && (!q || (r.name + " " + r.purl + " " + r.package).toLowerCase().includes(q));
+  const groups = {};
+  DATA.comparisons.filter(c => !project || c.project === project)
+    .forEach(c => (groups[c.project + "\\u0000" + c.branch] ??= []).push(c));
+  const html = Object.entries(groups).map(([key, comps]) => {
+    const [proj, branch] = key.split("\\u0000");
+    const timeline = comps.map(c => `<code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>: ${esc(c.summary)}`).join("<br>");
+    const sections = comps.map(c => {
+      let rows = c.rows.filter(keep);
+      // "from_*" columns sort on the from value, falling back to "to_*" for added components.
+      const val = r => String(r[sortKey] || r[sortKey.replace("from_", "to_")] || "");
+      if (sortKey) rows = [...rows].sort((a, b) => val(a).localeCompare(val(b)) * sortDir);
+      const body = rows.length ? `<div class="scroll"><table>
+        <tr>${COLS.map(([k, l]) => `<th data-k="${k}">${l}${sortKey === k ? (sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr>
+        ${rows.map(r => `<tr><td>${badge(r.change)}</td><td>${esc(r.name)}</td><td class="purl">${esc(r.purl)}</td>
+          <td>${fromTo(r.from_version, r.to_version)}</td><td>${fromTo(lic(r.from_licenses), lic(r.to_licenses))}</td>
+          <td>${fromTo(r.from_depth, r.to_depth)}</td></tr>`).join("")}
+      </table></div>` : `<div class="empty">No matching changes.</div>`;
+      return `<details ${rows.length ? "open" : ""}><summary><code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>
+        <span class="arrow">(${esc(c.from_date.slice(0, 16).replace("T", " "))} → ${esc(c.to_date.slice(0, 16).replace("T", " "))})</span>
+        · ${esc(c.summary)} · showing ${rows.length}</summary>${body}</details>`;
+    }).join("");
+    return `<h2>${esc(proj)} — <code>${esc(branch)}</code></h2><div class="timeline">${timeline}</div>${sections}`;
+  }).join("");
+  document.getElementById("groups").innerHTML = html || `<div class="empty">No comparisons in range.</div>`;
+  document.querySelectorAll("th[data-k]").forEach(th => th.onclick = () => {
+    sortDir = sortKey === th.dataset.k ? -sortDir : 1; sortKey = th.dataset.k; render();
+  });
+}
+fProject.onchange = render;
+document.getElementById("f-search").oninput = render;
+document.getElementById("f-changes").onchange = render;
+window.onbeforeprint = () => document.querySelectorAll("details").forEach(d => d.open = true);
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def write_html(path: str, comparisons: List[Dict], rows: List[Dict]) -> None:
+    data = {
+        "meta": report_meta(comparisons, rows),
+        "comparisons": [{**{k: v for k, v in c.items() if k != "counts"}, "summary": fmt_counts(c["counts"])}
+                        for c in comparisons],
+    }
+    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(HTML_TEMPLATE.replace("__DATA__", payload))
+
+
+# ============================================================
 # Main
 # ============================================================
 
@@ -342,7 +609,7 @@ def main():
         return dep_cache[loc]
 
     rows: List[Dict] = []
-    compared = 0
+    comparisons: List[Dict] = []
     for project in project_locators:
         try:
             refs = get_revisions(project)
@@ -354,19 +621,19 @@ def main():
                 if not old.get("resolved") or not new.get("resolved"):
                     print(f"  ! {project} {ref}: skipping unresolved revision(s)", file=sys.stderr)
                     continue
-                changes = diff(deps_for(old), deps_for(new))
-                compared += 1
-                print(f"{project} [{ref}] {short(old['locator'])} → {short(new['locator'])}: {len(changes)} change(s)")
-                for row in changes:
-                    rows.append({
-                        "project": project,
-                        "branch": ref.partition(":")[2] if ref.startswith("branch:") else ref,
-                        "from_revision": old["locator"],
-                        "to_revision": new["locator"],
-                        "from_date": old["createdAt"],
-                        "to_date": new["createdAt"],
-                        **row,
-                    })
+                context = {
+                    "project": project,
+                    "branch": ref.partition(":")[2] if ref.startswith("branch:") else ref,
+                    "from_revision": old["locator"],
+                    "to_revision": new["locator"],
+                    "from_date": old["createdAt"],
+                    "to_date": new["createdAt"],
+                }
+                changes = [{**context, **row} for row in diff(deps_for(old), deps_for(new))]
+                comparisons.append({**context, "rows": changes, "counts": counts(changes)})
+                rows += changes
+                print(f"{project} [{ref}] {short(old['locator'])} → {short(new['locator'])}: "
+                      f"{fmt_counts(counts(changes))}")
 
     with open(args.csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
@@ -377,8 +644,14 @@ def main():
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(totals.items())) or "no changes"
-    print(f"\n{compared} comparison(s), {len(rows)} row(s): {summary}")
+    print(f"\n{len(comparisons)} comparison(s), {len(rows)} row(s): {summary}")
     print(f"Wrote {args.csv}")
+    if args.markdown:
+        write_markdown(args.markdown, comparisons, rows)
+        print(f"Wrote {args.markdown}")
+    if args.html:
+        write_html(args.html, comparisons, rows)
+        print(f"Wrote {args.html}")
 
 
 if __name__ == "__main__":

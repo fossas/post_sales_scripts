@@ -12,13 +12,15 @@ within a date range, and report what was **added**, **removed**, **updated**
 - A **full** FOSSA API token. Push-only tokens are rejected with
   `403 ForbiddenError (code 2005): "This request is not permitted using a push-only API Token"`.
   Create one under *Account Settings → Integrations → API* with "Push only" unchecked.
-- Provide the token as `FOSSA_API_KEY`, e.g. in a `.env` file in this directory
-  (ignored by git):
+- Provide the token as `FOSSA_API_KEY`. The script uses the environment variable first and
+  falls back to a `.env` file next to the script (ignored by git):
 
   ```bash
   echo 'FOSSA_API_KEY=your-token' > .env
   chmod 600 .env
   ```
+
+  Or for a single run: `FOSSA_API_KEY=your-token python3 revision_compare.py ...`
 
 ## Usage
 
@@ -51,7 +53,26 @@ python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
 | `--no-baseline` | Don't use the last revision *before* `--start` as the baseline. |
 | `--include-unchanged` | Also write a row with `change=unchanged` for components present and unchanged in both revisions, giving the full component list. |
 | `--csv` | Output path (default `./revision_compare_results.csv`). |
+| `--html` | Also write a self-contained HTML report (see [Reports](#reports)). |
+| `--markdown` | Also write a Markdown report (see [Reports](#reports)). |
 | `--json-dir` | Also save each revision's raw dependency list as JSON. |
+
+### Reports
+
+Alongside the CSV, the script can write human-readable reports:
+
+```bash
+python3 revision_compare.py --start 2026-12-01 --all-projects \
+  --html report.html --markdown report.md
+```
+
+- **HTML**: a single self-contained file (no external assets) with totals per change type,
+  a *License changes* section, and per project/branch a revision timeline plus one
+  collapsible, sortable table per comparison. Filter by project, change type, or search by
+  component/purl. Supports light and dark mode. For a PDF, open it in a browser and
+  *Print → Save as PDF* (all sections are expanded for printing).
+- **Markdown**: the same summary, license changes and per-comparison tables, suitable for
+  pasting into a PR, Jira or Confluence. `unchanged` rows are counted but not listed.
 
 ### How it works
 
