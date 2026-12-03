@@ -7,11 +7,11 @@
 #     - or put FOSSA_API_KEY=<fossa api key> in a .env file next to this script
 #
 #   - Run the script:
-#     - python3 revision_compare.py                                   # shows help; a project scope is required
-#     - python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects
-#     - python3 revision_compare.py --start 2026-12-01 --project "custom+12345/my-project"
-#     - python3 revision_compare.py --start 2026-12-01 --title petclinic --branch main
-#     - python3 revision_compare.py --start 2026-12-01 --boundary   # one diff per branch: baseline vs latest
+#     - python3 revision_compare.py                                   # shows help; a project scope and an output are required
+#     - python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects --csv changes.csv
+#     - python3 revision_compare.py --start 2026-12-01 --project "custom+12345/my-project" --html report.html
+#     - python3 revision_compare.py --start 2026-12-01 --title petclinic --branch main --markdown report.md
+#     - python3 revision_compare.py --start 2026-12-01 --all-projects --summary --csv changes.csv   # one diff per branch: start vs end
 #     - python3 revision_compare.py --help
 #
 #   How it works:
@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, time as dtime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
@@ -76,13 +77,14 @@ parser.add_argument("--all-projects", action="store_true", help="All projects in
 parser.add_argument("--branch", action="append", default=[],
                     help="Only these branches. Repeatable. Default: all branches.")
 parser.add_argument("--include-tags", action="store_true", help="Also compare revisions on tags.")
-parser.add_argument("--boundary", action="store_true",
-                    help="One diff per branch (baseline vs last revision in range) instead of consecutive pairs.")
+parser.add_argument("--summary", "--boundary", dest="summary", action="store_true",
+                    help="One diff per branch: the state at --start (baseline) vs the last revision in range, "
+                         "instead of consecutive pairs. --boundary is an alias.")
 parser.add_argument("--no-baseline", action="store_true",
                     help="Do not compare the first revision in range with the last revision before --start.")
 parser.add_argument("--include-unchanged", action="store_true",
                     help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
-parser.add_argument("--csv", default="./revision_compare_results.csv", help="Output CSV path.")
+parser.add_argument("--csv", help="Write the changes as CSV here.")
 parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
 parser.add_argument("--html", help="Also write a self-contained, filterable HTML report here.")
 parser.add_argument("--markdown", help="Also write a Markdown report here.")
@@ -98,6 +100,8 @@ if scopes == 0:
     parser.error("specify --project, --title or --all-projects")
 if scopes > 1:
     parser.error("--project, --title and --all-projects are mutually exclusive")
+if not (args.csv or args.html or args.markdown):
+    parser.error("specify at least one output: --csv, --html or --markdown")
 
 if args.start and args.end and args.start > args.end:
     parser.error("--start must be before --end")
@@ -178,15 +182,35 @@ def get_revisions(project_locator: str) -> Dict[str, List[Dict]]:
     return refs
 
 
-def get_dependencies(revision_locator: str) -> List[Dict]:
-    deps, page = [], 1
+def fetch_dependencies(revision_locator: str) -> Tuple[List[Dict], int]:
+    deps, page, total = [], 1, 0
     while True:
         data = fossa_get(f"/v2/revisions/{enc(revision_locator)}/dependencies", {"page": page, "count": 500})
         batch = data.get("dependencies") or []
+        total = data.get("total") or 0
         deps += batch
-        if not batch or len(deps) >= (data.get("total") or 0):
-            return deps
+        if not batch or len(deps) >= total:
+            return deps, total
         page += 1
+
+
+def get_dependencies(revision_locator: str, attempts: int = 3) -> List[Dict]:
+    """Dependencies of a revision.
+
+    The API has been seen to transiently return an empty list for a resolved revision,
+    which would show up as every component removed and then re-added. Retry empty or
+    incomplete responses, and warn if it persists.
+    """
+    for attempt in range(1, attempts + 1):
+        deps, total = fetch_dependencies(revision_locator)
+        if deps and len(deps) >= total:
+            return deps
+        if attempt < attempts:
+            time.sleep(2 * attempt)
+    problem = "no dependencies" if not deps else f"{len(deps)} of {total} dependencies"
+    print(f"  ! {revision_locator}: FOSSA returned {problem} after {attempts} attempts; "
+          f"changes involving this revision may be wrong", file=sys.stderr)
+    return deps
 
 
 def created_at(revision: Dict) -> datetime:
@@ -305,7 +329,7 @@ def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "start": args.start.strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
         "end": args.end.strftime("%Y-%m-%d %H:%M UTC") if args.end else "(now)",
-        "mode": "boundary" if args.boundary else "consecutive",
+        "mode": "summary" if args.summary else "consecutive",
         "projects": len({c["project"] for c in comparisons}),
         "comparisons": len(comparisons),
         "totals": {k: v for k, v in totals.items() if v or k != "unchanged"},
@@ -572,7 +596,7 @@ def pairs(revisions: List[Dict]) -> List[Tuple[Dict, Dict]]:
     chain = ([before[-1]] if before and not args.no_baseline else []) + selected
     if len(chain) < 2:
         return []
-    if args.boundary:
+    if args.summary:
         return [(chain[0], chain[-1])]
     return list(zip(chain, chain[1:]))
 
@@ -635,17 +659,19 @@ def main():
                 print(f"{project} [{ref}] {short(old['locator'])} → {short(new['locator'])}: "
                       f"{fmt_counts(counts(changes))}")
 
-    with open(args.csv, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        writer.writeheader()
-        writer.writerows(rows)
+    if args.csv:
+        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
 
     totals = {}
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(totals.items())) or "no changes"
     print(f"\n{len(comparisons)} comparison(s), {len(rows)} row(s): {summary}")
-    print(f"Wrote {args.csv}")
+    if args.csv:
+        print(f"Wrote {args.csv}")
     if args.markdown:
         write_markdown(args.markdown, comparisons, rows)
         print(f"Wrote {args.markdown}")

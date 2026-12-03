@@ -25,20 +25,21 @@ within a date range, and report what was **added**, **removed**, **updated**
 ## Usage
 
 A project scope is required: exactly one of `--project`, `--title` or `--all-projects`.
+At least one output is required: `--csv`, `--html` and/or `--markdown` (there is no default).
 Running the script with no options prints the help and exits.
 
 ```bash
 cd python/scripts/revision-compare
 
 # All projects, all branches, revisions created in December 2026
-python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects --csv changes.csv
 
 # One project, one branch
 python3 revision_compare.py --start 2026-12-01 \
-  --project "custom+63813/revision-compare-sample" --branch main
+  --project "custom+63813/revision-compare-sample" --branch main --html report.html
 
-# Projects whose title contains "scanoss", one summary diff per branch
-python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
+# Projects whose title contains "scanoss", one summary diff per branch (state at start vs end)
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title scanoss --summary --markdown report.md
 ```
 
 | Option | Description |
@@ -49,10 +50,10 @@ python3 revision_compare.py --start 2026-12-01 --title scanoss --boundary
 | `--all-projects` | All projects in the organization. |
 | `--branch` | Only these branches. Repeatable. Default: all branches. |
 | `--include-tags` | Also compare revisions on tags (branches only by default). |
-| `--boundary` | One diff per branch, baseline vs last revision in range, instead of consecutive pairs. |
+| `--summary` | One diff per branch: the state at `--start` (last revision before it, else the first in range) vs the last revision in range. Intermediate churn is collapsed. Alias: `--boundary`. |
 | `--no-baseline` | Don't use the last revision *before* `--start` as the baseline. |
 | `--include-unchanged` | Also write a row with `change=unchanged` for components present and unchanged in both revisions, giving the full component list. |
-| `--csv` | Output path (default `./revision_compare_results.csv`). |
+| `--csv` | Write the changes as CSV (see [Output](#output)). |
 | `--html` | Also write a self-contained HTML report (see [Reports](#reports)). |
 | `--markdown` | Also write a Markdown report (see [Reports](#reports)). |
 | `--json-dir` | Also save each revision's raw dependency list as JSON. |
@@ -88,6 +89,11 @@ python3 revision_compare.py --start 2026-12-01 --all-projects \
    A component with several kinds of change (e.g. version and depth) gets one row per kind.
 
 Unresolved revisions (still being analyzed) are skipped with a warning.
+
+The dependencies endpoint has been seen to transiently return an **empty list** for a
+resolved revision, which would show up as every component removed and then re-added.
+Empty or incomplete responses are retried (3 attempts); if the problem persists, a
+warning names the revision so its changes can be treated with caution.
 
 ### Output
 
@@ -173,7 +179,7 @@ Revision 4 declares `slf4j-api` 1.7.36 directly (the version `httpclient5` alrea
 giving a single `depth_changed` row (transitive → direct, version unchanged). In revision 3 the
 same component gets both `updated` and `depth_changed` rows (2.0.9 direct → 1.7.36 transitive).
 
-With `--boundary`, revision 1 → 3 gives 19 changes in one diff (the union of both steps,
+With `--summary`, revision 1 → 3 gives 19 changes in one diff (the union of both steps,
 with intermediate versions collapsed).
 
 ### License data caveats
