@@ -18,8 +18,9 @@
 #
 #   Resumability:
 #     Every (project, version) row is written to the CSV as it finishes. On the next run,
-#     rows with status "success" are skipped; everything else is retried. Delete the CSV
-#     (or pass --fresh) to start over.
+#     rows with status "success" or "empty_sbom" are skipped; everything else is retried.
+#     Pass --retry-empty to retry "empty_sbom" rows (e.g. after rescanning in Black Duck).
+#     Delete the CSV (or pass --fresh) to start over.
 #
 #   Verified against:
 #   - blackducksoftware/hub-rest-api-python  examples/client/generate_sbom.py  (official)
@@ -51,6 +52,8 @@ parser.add_argument("--dry-run", action="store_true",
                     help="Enumerate projects/versions and apply filters, but do not create reports or upload to FOSSA.")
 parser.add_argument("--fresh", action="store_true",
                     help="Ignore any existing results CSV and start from scratch.")
+parser.add_argument("--retry-empty", action="store_true",
+                    help="Retry versions whose previous SBOM had 0 components (skipped by default).")
 parser.add_argument("--no-reuse", action="store_true",
                     help="Always generate a new SBOM report even if a completed one already exists.")
 parser.add_argument("--sbom-type", default="CYCLONEDX_16",
@@ -182,7 +185,9 @@ def load_previous_results() -> None:
             row = {k: row.get(k, "") for k in CSV_FIELDS}
             results[(row["project"], row["revision"])] = row
     done = sum(1 for r in results.values() if r["status"] == "success")
-    print(f"Resuming: {len(results)} rows in {CSV_OUTPUT_FILE}, {done} already successful (will be skipped)")
+    empty = sum(1 for r in results.values() if r["status"] == "empty_sbom")
+    print(f"Resuming: {len(results)} rows in {CSV_OUTPUT_FILE}, {done} already successful (will be skipped), "
+          f"{empty} empty SBOMs (will be {'retried' if args.retry_empty else 'skipped'})")
 
 
 def write_csv() -> None:
@@ -637,7 +642,10 @@ def main():
     projects = get_projects()
     print(f"Found {len(projects)} Black Duck projects" + ("  [DRY RUN]" if DRY_RUN else ""))
 
-    counts = {"queued": 0, "skipped_done": 0, "filtered": 0}
+    counts = {
+        "migrated": 0, "failed": 0, "empty_sbom": 0, "dry_run": 0,
+        "skipped_done": 0, "skipped_empty": 0, "filtered": 0,
+    }
 
     for project in projects:
         project_name = project["name"]
@@ -666,6 +674,10 @@ def main():
                 counts["skipped_done"] += 1
                 print(f"  └── Revision: {version_name}  (already migrated, skipping)")
                 continue
+            if prev and prev.get("status") == "empty_sbom" and not args.retry_empty:
+                counts["skipped_empty"] += 1
+                print(f"  └── Revision: {version_name}  (empty SBOM last run, skipping; use --retry-empty)")
+                continue
 
             row = base_row(project, version)
             if prev:  # keep anything useful from the failed attempt
@@ -684,7 +696,7 @@ def main():
                 row["report_url"] = existing or ""
                 row["report_reused"] = "yes" if existing else "no"
                 row["status"] = "dry-run"
-                counts["queued"] += 1
+                counts["dry_run"] += 1
                 print(f"      would migrate -> {row['fossa_project']}@{version_name}"
                       + (f"  (reusing existing report)" if existing else "  (would generate new report)"))
                 write_csv()
@@ -710,6 +722,7 @@ def main():
                     row.update(validate_sbom(sbom_path))
                 except EmptySBOM as e:
                     row.update({"component_count": "0", "status": "empty_sbom", "error": str(e)})
+                    counts["empty_sbom"] += 1
                     print(f"    ⚠️  {e} — not uploading")
                     write_csv()
                     continue
@@ -719,7 +732,7 @@ def main():
                 row["fossa_log"] = log_path
                 row["status"] = "success"
                 row["migrated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-                counts["queued"] += 1
+                counts["migrated"] += 1
 
             except Exception as e:
                 print(f"    ❌ Failed for project {project_name} revision {version_name}")
@@ -729,6 +742,7 @@ def main():
                 row["status"] = "failure"
                 row["error"] = str(e)
                 row["fossa_log"] = log_path if os.path.exists(log_path) else ""
+                counts["failed"] += 1
 
             write_csv()   # after every revision so progress survives a Ctrl+C
 
