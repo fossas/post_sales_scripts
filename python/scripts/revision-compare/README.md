@@ -106,7 +106,8 @@ comparisons with that revision are **skipped** rather than reported with phantom
 and listed under *Not compared*. An empty list is retried the same way, then accepted as a
 genuinely empty revision. If one project or comparison fails (network error, API error), it is skipped
 the same way and the results gathered so far are still written. If failures leave nothing
-to compare, no output file is written (existing reports are kept) and the script exits 1.
+to compare, no output is written (existing reports and `--json-dir` snapshots are kept) and
+the script exits 1.
 
 A package installed in several versions at once (e.g. npm resolving it through different
 dependency paths) is compared version by version: versions that appear or disappear are

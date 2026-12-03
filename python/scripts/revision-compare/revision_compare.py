@@ -673,10 +673,8 @@ def main(argv: Optional[List[str]] = None):
         project_locators = [p["id"] for p in get_projects()]
         print(f"Checking {len(project_locators)} project(s)")
 
-    if args.json_dir:
-        os.makedirs(args.json_dir, exist_ok=True)
-
     dep_cache: Dict[str, Optional[Dict[str, Dict[str, Dict]]]] = {}
+    snapshots: Dict[str, List[Dict]] = {}
 
     def deps_for(revision: Dict) -> Optional[Dict[str, Dict[str, Dict]]]:
         """Indexed dependencies of a revision (cached), or None when FOSSA's list is incomplete."""
@@ -685,9 +683,7 @@ def main(argv: Optional[List[str]] = None):
             deps = get_dependencies(loc)
             dep_cache[loc] = None if deps is None else index(deps)
             if deps is not None and args.json_dir:
-                name = re.sub(r"[^A-Za-z0-9._-]+", "_", loc)[:200]
-                with open(os.path.join(args.json_dir, f"{name}.json"), "w", encoding="utf-8") as f:
-                    json.dump(deps, f, indent=2)
+                snapshots[loc] = deps  # written after the failure guard, like the other outputs
         return dep_cache[loc]
 
     rows: List[Dict] = []
@@ -720,7 +716,8 @@ def main(argv: Optional[List[str]] = None):
                 skip(project, ref, f"{len(pending)} unresolved revision(s) in range not compared: "
                      + ", ".join(short(r["locator"]) for r in pending))
             before = [r for r in revisions if args.start and created_at(r) < args.start]
-            if before and not before[-1].get("resolved") and not args.no_baseline:
+            has_in_range = any(in_range(r) for r in resolved)
+            if has_in_range and before and not before[-1].get("resolved") and not args.no_baseline:
                 older = [r for r in before if r.get("resolved")]
                 fallback = f"using older {short(older[-1]['locator'])} as the baseline" if older else "no resolved baseline"
                 skip(project, ref, f"baseline {short(before[-1]['locator'])} before --start is unresolved; {fallback}")
@@ -749,6 +746,13 @@ def main(argv: Optional[List[str]] = None):
 
     if failures and not comparisons:
         sys.exit(f"\nNothing compared: {failures} failure(s), see warnings above. No output written.")
+
+    if args.json_dir:
+        os.makedirs(args.json_dir, exist_ok=True)
+        for loc, deps in snapshots.items():
+            name = re.sub(r"[^A-Za-z0-9._-]+", "_", loc)[:200]
+            with open(os.path.join(args.json_dir, f"{name}.json"), "w", encoding="utf-8") as f:
+                json.dump(deps, f, indent=2)
 
     if args.csv:
         with open(args.csv, "w", newline="", encoding="utf-8") as f:
