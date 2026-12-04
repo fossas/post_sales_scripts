@@ -1039,10 +1039,12 @@ def main(argv: Optional[List[str]] = None):
 
     if args.project:
         project_locators = args.project
-        for loc in project_locators:
-            title = lookup_project_title(loc)
-            if title:
-                project_titles[loc] = title
+        # Titles are only shown in the HTML/Markdown reports, so CSV-only runs skip the lookup.
+        if args.html or args.markdown:
+            for loc in project_locators:
+                title = lookup_project_title(loc)
+                if title:
+                    project_titles[loc] = title
     else:
         # No pre-filter on lastAnalyzed: it only reflects the project's default branch,
         # so it would hide projects whose other branches have revisions in range.

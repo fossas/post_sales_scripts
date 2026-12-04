@@ -112,6 +112,22 @@ class IssueDiffTest(ArgsMixin, unittest.TestCase):
         rows = sorted((r["change"], r["from_version"], r["to_version"]) for r in self.diff(old, new))
         self.assertEqual(rows, [("carried_over", "1", "3"), ("fixed", "10", ""), ("unchanged", "2", "2")])
 
+    def test_same_cve_on_two_packages_is_independent(self):
+        old = [vuln("CVE-1", "npm+a", "1"), vuln("CVE-1", "npm+b", "1")]
+        new = [vuln("CVE-1", "npm+a", "2")]
+        rows = sorted((r["package"], r["change"]) for r in self.diff(old, new))
+        self.assertEqual(rows, [("npm+a", "carried_over"), ("npm+b", "fixed")])
+
+    def test_every_version_accounted_for_exactly_once(self):
+        rc.args.include_unchanged = True
+        cases = [(("1", "2", "10"), ("2", "3")), (("1",), ("1", "2", "3")), (("4", "5"), ()), ((), ("7",))]
+        for old_versions, new_versions in cases:
+            with self.subTest(old=old_versions, new=new_versions):
+                rows = self.diff([vuln("CVE-1", "npm+a", v) for v in old_versions],
+                                 [vuln("CVE-1", "npm+a", v) for v in new_versions])
+                self.assertEqual(sorted(r["from_version"] for r in rows if r["from_version"]), sorted(old_versions))
+                self.assertEqual(sorted(r["to_version"] for r in rows if r["to_version"]), sorted(new_versions))
+
     def test_versions_pair_in_natural_order(self):
         old = [vuln("CVE-1", "npm+a", v) for v in ("9", "10")]
         new = [vuln("CVE-1", "npm+a", "11")]
@@ -234,6 +250,13 @@ class MainOutputTest(ArgsMixin, unittest.TestCase):
         self.assertEqual(code, 0)
         rows = read_csv(self.path("i.csv"))
         self.assertEqual([(r["issue"], r["change"]) for r in rows], [("CVE-1", "fixed")])
+
+    def test_csv_only_run_skips_title_lookup(self):
+        with mock.patch.object(rc, "lookup_project_title", return_value="T") as lookup:
+            run_main(["--project", "custom+1/p", "--csv", self.path("o.csv")])
+            self.assertEqual(lookup.call_count, 0)
+            run_main(["--project", "custom+1/p", "--html", self.path("r.html")])
+            self.assertEqual(lookup.call_count, 1)
 
     def test_markdown_project_link_is_escaped(self):
         with mock.patch.object(rc, "lookup_project_title", return_value="Pay ] API"):
