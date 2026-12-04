@@ -118,6 +118,12 @@ class IssueDiffTest(ArgsMixin, unittest.TestCase):
         rows = sorted((r["change"], r["from_version"], r["to_version"]) for r in self.diff(old, new))
         self.assertEqual(rows, [("carried_over", "9", "11"), ("fixed", "10", "")])
 
+    def test_version_key_is_stable_and_ascii_only(self):
+        self.assertEqual(sorted(["10", "9", "2.10.0", "2.9.1"], key=rc.version_key),
+                         ["2.9.1", "2.10.0", "9", "10"])
+        self.assertEqual(sorted(["1.00", "1.0"], key=rc.version_key), ["1.0", "1.00"])
+        self.assertEqual(sorted(["1²", "1a"], key=rc.version_key), ["1a", "1²"])  # no crash on "²"
+
     def test_rows_sorted_by_change_then_severity(self):
         new = [vuln("CVE-L", "npm+a", "1", "low"), vuln("CVE-C", "npm+b", "1", "critical")]
         self.assertEqual([r["issue"] for r in self.diff([], new)], ["CVE-C", "CVE-L"])

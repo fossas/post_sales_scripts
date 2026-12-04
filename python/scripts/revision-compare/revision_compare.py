@@ -533,9 +533,15 @@ def compare_issue(key: IssueKey, a: Optional[Dict], b: Optional[Dict]) -> Option
     }
 
 
-def version_key(version: str) -> List[Tuple[int, object]]:
-    """Natural sort key, so "9" sorts before "10" and "2.10.0" after "2.9.1"."""
-    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", version) if part]
+def version_key(version: str) -> Tuple[List[Tuple[int, object]], str]:
+    """Natural sort key, so "9" sorts before "10" and "2.10.0" after "2.9.1".
+
+    Only ASCII digit runs are compared as numbers (str.isdigit() also accepts e.g. "²"),
+    and the original string breaks ties ("1.0" vs "1.00"), so the order is always stable.
+    """
+    parts = [(0, int(part)) if re.fullmatch(r"[0-9]+", part) else (1, part)
+             for part in re.split(r"([0-9]+)", version) if part]
+    return parts, version
 
 
 def diff_issues(old: Dict[IssueKey, Dict[str, Dict]], new: Dict[IssueKey, Dict[str, Dict]]) -> List[Dict]:

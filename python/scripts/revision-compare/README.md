@@ -217,7 +217,8 @@ Other fetchers (e.g. `archive`, `url`, `user`) get an empty purl.
 ## Tests
 
 `test_revision_compare.py` covers the comparison logic and output rules with the FOSSA API
-stubbed out, so it needs no token or network. It uses only the standard library:
+stubbed out, so it needs no token or network. The tests themselves use only the standard
+library, but they import the script, so `requests` must be installed (as for running it):
 
 ```bash
 cd python/scripts/revision-compare
