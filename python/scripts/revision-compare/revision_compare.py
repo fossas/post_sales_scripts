@@ -757,6 +757,11 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 a { color: var(--depth); }
 .arrow { color: var(--muted); }
 .empty { color: var(--muted); padding: 12px; }
+details.skipped { border: 0; background: transparent; margin: 0; }
+details.skipped > summary { background: transparent; padding: 0; border-radius: 0; }
+details.skipped[open] > summary { border-bottom: 0; }
+details.skipped > summary h2 { display: inline-block; border-bottom: 0; margin-bottom: 4px; }
+details.skipped > summary .meta { display: block; margin: 0 0 8px; }
 @media print {
   .filters { display: none; }
   details { break-inside: avoid; }
@@ -817,11 +822,13 @@ if (m.issue_totals) {
   </table></div>` : `<p class="meta">No new issues.</p>`);
 }
 if (DATA.skipped.length) {
-  document.getElementById("skipped").innerHTML = `<h2>Not compared</h2>
-    <p class="meta">These were skipped, so the changes below may be incomplete.</p><div class="scroll"><table>
+  // Collapsed by default: it can be long and is context, not the report's main data.
+  document.getElementById("skipped").innerHTML = `<details class="skipped"><summary><h2>Not compared (${DATA.skipped.length})</h2>
+    <span class="meta">These were skipped, so the changes below may be incomplete. Click to expand.</span></summary>
+    <div class="scroll"><table>
     <tr><th>Project</th><th>Branch</th><th>Reason</th></tr>
     ${DATA.skipped.map(x => `<tr><td>${esc(x.project)}</td><td>${esc(x.branch)}</td><td>${esc(x.reason)}</td></tr>`).join("")}
-  </table></div>`;
+  </table></div></details>`;
 }
 const licRows = DATA.comparisons.flatMap(c => c.rows.filter(r => r.change === "license_changed"));
 if (licRows.length) {
