@@ -12,6 +12,7 @@
 #     - python3 revision_compare.py --start 2026-12-01 --project "custom+12345/my-project" --html report.html
 #     - python3 revision_compare.py --start 2026-12-01 --title petclinic --branch main --markdown report.md
 #     - python3 revision_compare.py --start 2026-12-01 --all-projects --summary --csv changes.csv   # one diff per branch: start vs end
+#     - python3 revision_compare.py --start 2026-12-01 --title petclinic --issues --issues-csv issues.csv --html report.html
 #     - python3 revision_compare.py --help
 #
 #   How it works:
@@ -21,6 +22,8 @@
 #     compared with the last revision before --start, when there is one (--no-baseline
 #     disables that). Components are matched on their locator without the version and
 #     reported as added / removed / updated / license_changed / depth_changed.
+#     With --issues, each revision's active FOSSA issues are compared the same way, keyed on
+#     the issue and the package without version, and reported as new / fixed / carried_over.
 
 import argparse
 import csv
@@ -38,7 +41,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 FOSSA_API = "https://app.fossa.com/api"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +53,12 @@ CSV_FIELDS = [
     "from_version", "to_version", "from_licenses", "to_licenses", "from_depth", "to_depth",
 ]
 UNKNOWN_LICENSE = "unknown"
+ISSUE_CSV_FIELDS = [
+    "project", "branch",
+    "from_revision", "to_revision", "from_date", "to_date",
+    "category", "change", "issue", "title", "severity", "cvss",
+    "package", "name", "purl", "from_version", "to_version", "depth", "fix_version", "url",
+]
 
 
 def csv_safe(value):
@@ -95,8 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-baseline", action="store_true",
                         help="Do not compare the first revision in range with the last revision before --start.")
     parser.add_argument("--include-unchanged", action="store_true",
-                        help="Also write a row (change=unchanged) for components present and unchanged in both revisions.")
+                        help="Also write a row (change=unchanged) for components (and, with --issues, issues) "
+                             "present and unchanged in both revisions.")
+    parser.add_argument("--issues", action="store_true",
+                        help="Also compare the active FOSSA issues (vulnerability, licensing, quality) of the same revisions.")
     parser.add_argument("--csv", help="Write the changes as CSV here.")
+    parser.add_argument("--issues-csv", help="Write the issue changes as CSV here. Implies --issues.")
     parser.add_argument("--json-dir", help="Also save each revision's raw dependency list as JSON here.")
     parser.add_argument("--html", help="Also write a self-contained, filterable HTML report here.")
     parser.add_argument("--markdown", help="Also write a Markdown report here.")
@@ -115,8 +128,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         parser.error("specify --project, --title or --all-projects")
     if scopes > 1:
         parser.error("--project, --title and --all-projects are mutually exclusive")
-    if not (parsed.csv or parsed.html or parsed.markdown):
-        parser.error("specify at least one output: --csv, --html or --markdown")
+    if not (parsed.csv or parsed.issues_csv or parsed.html or parsed.markdown):
+        parser.error("specify at least one output: --csv, --issues-csv, --html or --markdown")
+    if parsed.issues_csv:
+        parsed.issues = True
     if parsed.start and parsed.end and parsed.start > parsed.end:
         parser.error("--start must be before --end")
     return parsed
@@ -250,6 +265,31 @@ def get_dependencies(revision_locator: str, attempts: int = 3) -> Optional[List[
     return None
 
 
+ISSUE_CATEGORIES = ["vulnerability", "licensing", "quality"]
+ISSUES_PAGE = 100
+
+
+def get_issues(revision_locator: str) -> List[Dict]:
+    """Active (not ignored) issues of a revision in every category, each tagged with its `category`.
+
+    `scope[revision]` takes the bare revision id (the part after '$'); the full locator gives 404.
+    """
+    project, _, revision = revision_locator.rpartition("$")
+    issues: List[Dict] = []
+    for category in ISSUE_CATEGORIES:
+        page = 1
+        while True:
+            batch = fossa_get("/v2/issues", {
+                "category": category, "scope[type]": "project", "scope[id]": project,
+                "scope[revision]": revision, "status": "active", "page": page, "count": ISSUES_PAGE,
+            }).get("issues") or []
+            issues += [{**issue, "category": category} for issue in batch]
+            if len(batch) < ISSUES_PAGE:
+                break
+            page += 1
+    return issues
+
+
 def created_at(revision: Dict) -> datetime:
     return datetime.fromisoformat(revision["createdAt"].replace("Z", "+00:00"))
 
@@ -372,17 +412,130 @@ def diff(old: Dict[str, Dict[str, Dict]], new: Dict[str, Dict[str, Dict]]) -> Li
     return rows
 
 # ============================================================
+# Issue diff
+# ============================================================
+#   FOSSA's own compare endpoints report issues per package version, so a CVE that
+#   survives a version bump shows as remediated + new. Here an issue is keyed on what it
+#   is and the package without version, so it shows as carried_over instead.
+
+ISSUE_CHANGE_ORDER = ["new", "fixed", "carried_over", "unchanged"]
+SEVERITY_ORDER = ["critical", "high", "medium", "low", "unknown", ""]
+
+IssueKey = Tuple[str, str, str]
+
+
+def issue_package(issue: Dict) -> Tuple[str, str]:
+    """Package without version and the version, from the issue's source locator."""
+    fetcher, package, version = split_locator((issue.get("source") or {}).get("id") or "")
+    return f"{fetcher}+{package}", version
+
+
+def issue_key(issue: Dict) -> IssueKey:
+    """(category, what the issue is, package without version)."""
+    category = issue["category"]
+    if category == "vulnerability":
+        what = issue.get("vulnId") or issue.get("cve") or issue.get("title") or ""
+    elif category == "licensing":
+        what = f"{issue.get('type') or ''}|{issue.get('license') or ''}"
+    else:
+        what = issue.get("type") or ""
+    return category, what, issue_package(issue)[0]
+
+
+def index_issues(issues: Iterable[Dict]) -> Dict[IssueKey, Dict[str, Dict]]:
+    """Key each issue by issue_key(), then by package version (co-installed versions are kept apart)."""
+    out: Dict[IssueKey, Dict[str, Dict]] = {}
+    for issue in issues:
+        out.setdefault(issue_key(issue), {}).setdefault(issue_package(issue)[1], issue)
+    return out
+
+
+def severity_rank(severity: str) -> int:
+    return SEVERITY_ORDER.index(severity) if severity in SEVERITY_ORDER else len(SEVERITY_ORDER)
+
+
+def compare_issue(key: IssueKey, a: Optional[Dict], b: Optional[Dict]) -> Optional[Dict]:
+    """Change row for one issue between two revisions (a: old, b: new), or None when unchanged."""
+    a_ver = issue_package(a)[1] if a else ""
+    b_ver = issue_package(b)[1] if b else ""
+    if a is None:
+        change = "new"
+    elif b is None:
+        change = "fixed"
+    elif a_ver != b_ver:
+        change = "carried_over"
+    elif args.include_unchanged:
+        change = "unchanged"
+    else:
+        return None
+    current = b or a
+    category = key[0]
+    vuln = category == "vulnerability"
+    source = current.get("source") or {}
+    remediation = current.get("remediation") or {}
+    if vuln:
+        title = current.get("title")
+    elif category == "licensing":
+        title = current.get("license")
+    else:
+        title = current.get("title")
+    return {
+        "category": category,
+        "change": change,
+        "issue": ((current.get("cve") or current.get("vulnId")) if vuln else current.get("type")) or "",
+        "title": title or "",
+        "severity": (current.get("severity") or "") if vuln else "",
+        "cvss": current.get("cvss") if vuln and current.get("cvss") is not None else "",
+        "package": key[2],
+        "name": source.get("name") or split_locator(source.get("id") or "")[1],
+        "purl": to_purl(source.get("id") or ""),
+        "from_version": a_ver,
+        "to_version": b_ver,
+        "depth": "direct" if ((current.get("depths") or {}).get("direct") or 0) > 0 else "transitive",
+        "fix_version": remediation.get("completeFix") or remediation.get("partialFix") or "",
+        "url": (b or {}).get("url") or (a or {}).get("url") or "",
+    }
+
+
+def diff_issues(old: Dict[IssueKey, Dict[str, Dict]], new: Dict[IssueKey, Dict[str, Dict]]) -> List[Dict]:
+    """Issue change rows, sorted by change then severity.
+
+    Per key, versions present on both sides are matched first (unchanged); the remaining
+    old and new versions are paired in version order (carried_over), and what is left is
+    fixed (old only) or new (new only).
+    """
+    rows = []
+    for key in sorted(old.keys() | new.keys()):
+        a_versions, b_versions = old.get(key, {}), new.get(key, {})
+        both = a_versions.keys() & b_versions.keys()
+        a_rest = [a_versions[v] for v in sorted(a_versions.keys() - both)]
+        b_rest = [b_versions[v] for v in sorted(b_versions.keys() - both)]
+        matched = [(a_versions[v], b_versions[v]) for v in sorted(both)] + list(zip(a_rest, b_rest))
+        matched += [(a, None) for a in a_rest[len(b_rest):]] + [(None, b) for b in b_rest[len(a_rest):]]
+        rows += [row for row in (compare_issue(key, a, b) for a, b in matched) if row]
+    return sorted(rows, key=lambda r: (ISSUE_CHANGE_ORDER.index(r["change"]), severity_rank(r["severity"]),
+                                       r["package"], r["issue"] or "", r["to_version"] or r["from_version"]))
+
+# ============================================================
 # Reports (HTML / Markdown)
 # ============================================================
 
 CHANGE_ORDER = ["license_changed", "added", "removed", "updated", "depth_changed", "unchanged"]
 
 
+def issue_rows_of(comparisons: List[Dict]) -> List[Dict]:
+    return [r for c in comparisons for r in c.get("issues") or []]
+
+
+def report_title() -> str:
+    return "Revision component and issue changes" if args.issues else "Revision component changes"
+
+
 def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
     totals = {c: 0 for c in CHANGE_ORDER}
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
-    return {
+    meta = {
         "version": __version__,
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "start": args.start.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if args.start else "(no lower bound)",
@@ -392,6 +545,11 @@ def report_meta(comparisons: List[Dict], rows: List[Dict]) -> Dict:
         "comparisons": len(comparisons),
         "totals": {k: v for k, v in totals.items() if v or k != "unchanged"},
     }
+    if args.issues:
+        issue_totals = counts(issue_rows_of(comparisons))
+        meta["issue_totals"] = {k: issue_totals.get(k, 0) for k in ISSUE_CHANGE_ORDER
+                                if issue_totals.get(k) or k != "unchanged"}
+    return meta
 
 
 def counts(rows: List[Dict]) -> Dict[str, int]:
@@ -407,6 +565,15 @@ def fmt_counts(c: Dict[str, int]) -> str:
     return " ".join(parts) or "no changes"
 
 
+def fmt_issue_counts(c: Optional[Dict[str, int]]) -> str:
+    """Issue counts for one comparison; None means its issues could not be fetched."""
+    if c is None:
+        return "issues not compared"
+    labels = {"new": "+{} new", "fixed": "−{} fixed", "carried_over": "~{} carried"}
+    parts = [fmt.format(c[k]) for k, fmt in labels.items() if c.get(k)]
+    return "issues " + " ".join(parts) if parts else "no issue changes"
+
+
 def md_cell(value: str) -> str:
     return (value or "").replace("|", "\\|").replace("\n", " ")
 
@@ -416,14 +583,28 @@ def md_from_to(a: str, b: str) -> str:
     return (a or "—") if a == b else f"{a or '—'} → {b or '—'}"
 
 
+def md_issue(row: Dict) -> str:
+    """The issue id, linked to the issue in FOSSA when there is a URL."""
+    url = row["url"] or ""
+    if not url.startswith("https://"):
+        return md_cell(row["issue"])
+    return f"[{md_cell(row['issue'])}]({url.replace(' ', '%20').replace('(', '%28').replace(')', '%29').replace('|', '%7C')})"
+
+
+def issue_sort_key(row: Dict) -> Tuple:
+    return severity_rank(row["severity"]), row["package"], row["issue"]
+
+
 def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped: List[Dict]) -> None:
     meta = report_meta(comparisons, rows)
+    issue_totals = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in meta.get("issue_totals", {}).items())
     out = [
-        "# Revision component changes",
+        f"# {report_title()}",
         "",
         f"- **Range:** {meta['start']} → {meta['end']}",
         f"- **Mode:** {meta['mode']}",
         f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
+        *([f"- **Issues:** {issue_totals}"] if args.issues else []),
         f"- **Generated:** {meta['generated']} by revision_compare.py {meta['version']}",
         "",
         "| Change | Count |",
@@ -436,6 +617,17 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
                 "These were skipped, so the changes below may be incomplete.", "",
                 "| Project | Branch | Reason |", "|---|---|---|"]
         out += [f"| {md_cell(x['project'])} | {md_cell(x['branch'])} | {md_cell(x['reason'])} |" for x in skipped]
+        out.append("")
+    if args.issues:
+        new_issues = sorted((r for r in issue_rows_of(comparisons) if r["change"] == "new"), key=issue_sort_key)
+        out += ["## New issues", ""]
+        if new_issues:
+            out += ["| Project | Branch | Issue | Severity | Package | Version | Fix |", "|---|---|---|---|---|---|---|"]
+            out += [f"| {md_cell(r['project'])} | {md_cell(r['branch'])} | {md_issue(r)} | {md_cell(r['severity']) or '—'} | "
+                    f"`{md_cell(r['package'])}` | {md_cell(r['to_version']) or '—'} | {md_cell(r['fix_version']) or '—'} |"
+                    for r in new_issues]
+        else:
+            out.append("No new issues.")
         out.append("")
     lic = [r for r in rows if r["change"] == "license_changed"]
     if lic:
@@ -451,14 +643,32 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         by_ref.setdefault((c["project"], c["branch"]), []).append(c)
     for (project, branch), comps in by_ref.items():
         out += [f"## {md_cell(project)} — `{branch}`", ""]
-        out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}" for c in comps]
+        out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}"
+                + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "") for c in comps]
         out.append("")
         for c in comps:
             changed = [r for r in c["rows"] if r["change"] != "unchanged"]
+            issues = [r for r in c.get("issues") or [] if r["change"] != "unchanged"]
+            if not changed and not issues:
+                continue
+            out += [f"### `{short(c['from_revision'])}` → `{short(c['to_revision'])}`", ""]
+            if issues:
+                out += ["**Issues**", "",
+                        "| Change | Category | Issue | Title | Severity | Package | Version | Fix |",
+                        "|---|---|---|---|---|---|---|---|"]
+                out += [f"| {r['change']} | {r['category']} | {md_issue(r)} | {md_cell(r['title']) or '—'} | "
+                        f"{md_cell(r['severity']) or '—'} | `{md_cell(r['package'])}` | "
+                        f"{md_from_to(r['from_version'], r['to_version'])} | {md_cell(r['fix_version']) or '—'} |"
+                        for r in issues]
+                unchanged = len(c["issues"]) - len(issues)
+                if unchanged:
+                    out.append(f"\n_{unchanged} unchanged issue(s) omitted._")
+                out.append("")
             if not changed:
                 continue
-            out += [f"### `{short(c['from_revision'])}` → `{short(c['to_revision'])}`", "",
-                    "| Change | Component | purl | Version | Licenses | Depth |", "|---|---|---|---|---|---|"]
+            if args.issues:
+                out += ["**Components**", ""]
+            out += ["| Change | Component | purl | Version | Licenses | Depth |", "|---|---|---|---|---|---|"]
             for r in changed:
                 out.append(
                     f"| {r['change']} | {md_cell(r['name'])} | `{md_cell(r['purl'])}` | "
@@ -478,13 +688,15 @@ HTML_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Revision component changes</title>
+<title>__TITLE__</title>
 <style>
 :root {
   --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --border: #d0d7de; --panel: #f6f8fa;
   --added: #1a7f37; --added-bg: #dafbe1; --removed: #cf222e; --removed-bg: #ffebe9;
   --updated: #9a6700; --updated-bg: #fff8c5; --license: #8250df; --license-bg: #fbefff;
   --depth: #0969da; --depth-bg: #ddf4ff; --unchanged: #656d76; --unchanged-bg: #f6f8fa;
+  --critical: #a40e26; --critical-bg: #ffdce0; --high: #bc4c00; --high-bg: #fff1e5;
+  --medium: #9a6700; --medium-bg: #fff8c5; --low: #0969da; --low-bg: #ddf4ff;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -492,6 +704,8 @@ HTML_TEMPLATE = """<!doctype html>
     --added: #3fb950; --added-bg: #12261e; --removed: #f85149; --removed-bg: #2d1214;
     --updated: #d29922; --updated-bg: #2b2111; --license: #bc8cff; --license-bg: #231a35;
     --depth: #58a6ff; --depth-bg: #0c2341; --unchanged: #8d96a0; --unchanged-bg: #161b22;
+    --critical: #ff7b72; --critical-bg: #3d1116; --high: #ffa657; --high-bg: #3a2410;
+    --medium: #d29922; --medium-bg: #2b2111; --low: #58a6ff; --low-bg: #0c2341;
   }
 }
 * { box-sizing: border-box; }
@@ -528,6 +742,19 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .license_changed { color: var(--license); background: var(--license-bg); }
 .depth_changed { color: var(--depth); background: var(--depth-bg); }
 .unchanged { color: var(--unchanged); background: var(--unchanged-bg); }
+.new { color: var(--removed); background: var(--removed-bg); }
+.fixed { color: var(--added); background: var(--added-bg); }
+.carried_over { color: var(--updated); background: var(--updated-bg); }
+.sev-critical { color: var(--critical); background: var(--critical-bg); }
+.sev-high { color: var(--high); background: var(--high-bg); }
+.sev-medium { color: var(--medium); background: var(--medium-bg); }
+.sev-low { color: var(--low); background: var(--low-bg); }
+.sev-unknown { color: var(--unchanged); background: var(--unchanged-bg); }
+.cards-label, .table-label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: .04em; margin: 14px 0 6px; }
+.table-label { margin: 10px 12px 4px; }
+.sub { color: var(--muted); font-size: 12px; }
+a { color: var(--depth); }
 .arrow { color: var(--muted); }
 .empty { color: var(--muted); padding: 12px; }
 @media print {
@@ -539,10 +766,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 </head>
 <body>
 <main>
-<h1>Revision component changes</h1>
+<h1>__TITLE__</h1>
 <div class="meta" id="meta"></div>
+<div class="cards-label" id="cards-label" hidden>Components</div>
 <div class="cards" id="cards"></div>
+<div id="issue-cards"></div>
 <div id="skipped"></div>
+<div id="new-issues"></div>
 <div id="license"></div>
 <div class="filters">
   <select id="f-project" aria-label="Project"><option value="">All projects</option></select>
@@ -554,12 +784,18 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <script>
 const DATA = __DATA__;
 const LABELS = {added: "added", removed: "removed", updated: "updated", license_changed: "license changed",
-  depth_changed: "depth changed", unchanged: "unchanged"};
+  depth_changed: "depth changed", unchanged: "unchanged", new: "new", fixed: "fixed", carried_over: "carried over"};
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
 const short = loc => loc.slice(loc.lastIndexOf("$") + 1);
 const lic = s => (s || "").split(";").join(", ");
 const fromTo = (a, b) => a === b ? esc(a || "—") : `${esc(a || "—")} <span class="arrow">→</span> ${esc(b || "—")}`;
 const badge = c => `<span class="badge ${c}">${LABELS[c] || c}</span>`;
+const SEVERITIES = ["critical", "high", "medium", "low", "unknown"];
+const sevRank = s => SEVERITIES.includes(s) ? SEVERITIES.indexOf(s) : SEVERITIES.length;
+const sevBadge = s => s ? `<span class="badge sev-${SEVERITIES.includes(s) ? s : "unknown"}">${esc(s)}</span>` : "—";
+const issueLink = r => (r.url || "").startsWith("https://")
+  ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.issue)}</a>` : esc(r.issue);
+const pkg = r => `${esc(r.name)}<div class="sub">${esc(r.package)}</div>`;
 const m = DATA.meta;
 
 document.getElementById("meta").textContent =
@@ -567,6 +803,19 @@ document.getElementById("meta").textContent =
 document.getElementById("cards").innerHTML = Object.entries(m.totals)
   .map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("");
 
+if (m.issue_totals) {
+  document.getElementById("cards-label").hidden = false;
+  document.getElementById("issue-cards").innerHTML = `<div class="cards-label">Issues</div><div class="cards">${
+    Object.entries(m.issue_totals).map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("")}</div>`;
+  document.getElementById("f-search").placeholder = "Search component, purl, package or CVE";
+  const fresh = DATA.comparisons.flatMap(c => (c.issues || []).filter(r => r.change === "new"))
+    .sort((a, b) => sevRank(a.severity) - sevRank(b.severity) || a.package.localeCompare(b.package) || a.issue.localeCompare(b.issue));
+  document.getElementById("new-issues").innerHTML = `<h2>New issues</h2>` + (fresh.length ? `<div class="scroll"><table>
+    <tr><th>Project</th><th>Branch</th><th>Issue</th><th>Severity</th><th>Package</th><th>Version</th><th>Fix</th></tr>
+    ${fresh.map(r => `<tr><td>${esc(r.project)}</td><td>${esc(r.branch)}</td><td>${issueLink(r)}<div class="sub">${esc(r.title)}</div></td>
+      <td>${sevBadge(r.severity)}</td><td>${pkg(r)}</td><td>${esc(r.to_version || "—")}</td><td>${esc(r.fix_version || "—")}</td></tr>`).join("")}
+  </table></div>` : `<p class="meta">No new issues.</p>`);
+}
 if (DATA.skipped.length) {
   document.getElementById("skipped").innerHTML = `<h2>Not compared</h2>
     <p class="meta">These were skipped, so the changes below may be incomplete.</p><div class="scroll"><table>
@@ -599,12 +848,16 @@ function render() {
   const types = new Set([...document.querySelectorAll("#f-changes input:checked")].map(i => i.value));
   const q = document.getElementById("f-search").value.trim().toLowerCase();
   const keep = r => types.has(r.change) && (!q || (r.name + " " + r.purl + " " + r.package).toLowerCase().includes(q));
+  // Issues ignore the change-type filter; unchanged issues are counted, not listed.
+  const keepIssue = r => r.change !== "unchanged"
+    && (!q || [r.issue, r.title, r.name, r.purl, r.package].join(" ").toLowerCase().includes(q));
+  const withIssues = c => c.issue_summary ? ` · ${esc(c.issue_summary)}` : "";
   const groups = {};
   DATA.comparisons.filter(c => !project || c.project === project)
     .forEach(c => (groups[c.project + "\\u0000" + c.branch] ??= []).push(c));
   const html = Object.entries(groups).map(([key, comps]) => {
     const [proj, branch] = key.split("\\u0000");
-    const timeline = comps.map(c => `<code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>: ${esc(c.summary)}`).join("<br>");
+    const timeline = comps.map(c => `<code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>: ${esc(c.summary)}${withIssues(c)}`).join("<br>");
     const sections = comps.map(c => {
       let rows = c.rows.filter(keep);
       // "from_*" columns sort on the from value, falling back to "to_*" for added components.
@@ -616,9 +869,19 @@ function render() {
           <td>${fromTo(r.from_version, r.to_version)}</td><td>${fromTo(lic(r.from_licenses), lic(r.to_licenses))}</td>
           <td>${fromTo(r.from_depth, r.to_depth)}</td></tr>`).join("")}
       </table></div>` : `<div class="empty">No matching changes.</div>`;
-      return `<details ${rows.length ? "open" : ""}><summary><code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>
+      const issues = (c.issues || []).filter(keepIssue);
+      const hidden = (c.issues || []).filter(r => r.change === "unchanged").length;
+      const issueBody = !m.issue_totals ? "" : `<div class="table-label">Issues</div>` + (issues.length ? `<div class="scroll"><table>
+        <tr><th>Change</th><th>Category</th><th>Issue</th><th>Severity</th><th>Package</th><th>Version</th><th>Depth</th><th>Fix</th></tr>
+        ${issues.map(r => `<tr><td>${badge(r.change)}</td><td>${esc(r.category)}</td><td>${issueLink(r)}<div class="sub">${esc(r.title)}</div></td>
+          <td>${sevBadge(r.severity)}</td><td>${pkg(r)}</td><td>${fromTo(r.from_version, r.to_version)}</td>
+          <td>${esc(r.depth)}</td><td>${esc(r.fix_version || "—")}</td></tr>`).join("")}
+      </table></div>` : `<div class="empty">${c.issue_counts === null ? "Issues not compared." : "No matching issue changes."}</div>`)
+        + (hidden ? `<div class="empty">${hidden} unchanged issue(s) not listed.</div>` : "")
+        + `<div class="table-label">Components</div>`;
+      return `<details ${rows.length || issues.length ? "open" : ""}><summary><code>${esc(short(c.from_revision))}</code> → <code>${esc(short(c.to_revision))}</code>
         <span class="arrow">(${esc(c.from_date.slice(0, 16).replace("T", " "))} → ${esc(c.to_date.slice(0, 16).replace("T", " "))})</span>
-        · ${esc(c.summary)} · showing ${rows.length}</summary>${body}</details>`;
+        · ${esc(c.summary)}${withIssues(c)} · showing ${rows.length}</summary>${issueBody}${body}</details>`;
     }).join("");
     return `<h2>${esc(proj)} — <code>${esc(branch)}</code></h2><div class="timeline">${timeline}</div>${sections}`;
   }).join("");
@@ -642,12 +905,14 @@ def write_html(path: str, comparisons: List[Dict], rows: List[Dict], skipped: Li
     data = {
         "meta": report_meta(comparisons, rows),
         "skipped": skipped,
-        "comparisons": [{**{k: v for k, v in c.items() if k != "counts"}, "summary": fmt_counts(c["counts"])}
+        "comparisons": [{**{k: v for k, v in c.items() if k != "counts"},
+                         "summary": fmt_counts(c["counts"]),
+                         **({"issue_summary": fmt_issue_counts(c["issue_counts"])} if args.issues else {})}
                         for c in comparisons],
     }
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     with open(path, "w", encoding="utf-8") as f:
-        f.write(HTML_TEMPLATE.replace("__DATA__", payload))
+        f.write(HTML_TEMPLATE.replace("__TITLE__", report_title()).replace("__DATA__", payload))
 
 
 # ============================================================
@@ -704,7 +969,22 @@ def main(argv: Optional[List[str]] = None):
                 snapshots[loc] = deps  # written after the failure guard, like the other outputs
         return dep_cache[loc]
 
+    issue_cache: Dict[str, object] = {}
+
+    def issues_for(revision: Dict) -> Dict[IssueKey, Dict[str, Dict]]:
+        """Indexed active issues of a revision (cached). A failed fetch is cached and raised again."""
+        loc = revision["locator"]
+        if loc not in issue_cache:
+            try:
+                issue_cache[loc] = index_issues(get_issues(loc))
+            except (requests.RequestException, ValueError) as e:
+                issue_cache[loc] = e
+        if isinstance(issue_cache[loc], Exception):
+            raise issue_cache[loc]
+        return issue_cache[loc]
+
     rows: List[Dict] = []
+    issue_rows: List[Dict] = []
     comparisons: List[Dict] = []
     skipped: List[Dict] = []
 
@@ -758,9 +1038,22 @@ def main(argv: Optional[List[str]] = None):
                     "to_date": new["createdAt"],
                 }
                 changes = [{**context, **row} for row in diff(old_deps, new_deps)]
-                comparisons.append({**context, "rows": changes, "counts": counts(changes)})
+                comparison = {**context, "rows": changes, "counts": counts(changes)}
+                line = f"{project} [{ref}] {pair}: {fmt_counts(counts(changes))}"
+                if args.issues:
+                    # An issue fetch failure keeps the component rows; only the issues are skipped.
+                    try:
+                        issue_changes = [{**context, **row} for row in diff_issues(issues_for(old), issues_for(new))]
+                    except (requests.RequestException, ValueError) as e:
+                        skip(project, ref, f"{pair}: could not fetch issues ({e})", failure=True)
+                        issue_changes = None
+                    comparison["issues"] = issue_changes or []
+                    comparison["issue_counts"] = None if issue_changes is None else counts(issue_changes)
+                    issue_rows += issue_changes or []
+                    line += f" · {fmt_issue_counts(comparison['issue_counts'])}"
+                comparisons.append(comparison)
                 rows += changes
-                print(f"{project} [{ref}] {pair}: {fmt_counts(counts(changes))}")
+                print(line)
 
     if failures and not comparisons:
         sys.exit(f"\nNothing compared: {failures} failure(s), see warnings above. No output written.")
@@ -780,15 +1073,26 @@ def main(argv: Optional[List[str]] = None):
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
             writer.writerows({k: csv_safe(v) for k, v in row.items() if k in CSV_FIELDS} for row in rows)
+    if args.issues_csv:
+        with open(args.issues_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=ISSUE_CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows({k: csv_safe(v) for k, v in row.items() if k in ISSUE_CSV_FIELDS} for row in issue_rows)
 
     totals = {}
     for row in rows:
         totals[row["change"]] = totals.get(row["change"], 0) + 1
     summary = ", ".join(f"{k}={v}" for k, v in sorted(totals.items())) or "no changes"
+    if args.issues:
+        issue_totals = counts(issue_rows)
+        summary += f"; {len(issue_rows)} issue row(s): " + (
+            ", ".join(f"{k}={issue_totals[k]}" for k in ISSUE_CHANGE_ORDER if issue_totals.get(k)) or "no changes")
     print(f"\n{len(comparisons)} comparison(s), {len(rows)} row(s): {summary}"
           + (f", {len(skipped)} skipped (see warnings)" if skipped else ""))
     if args.csv:
         print(f"Wrote {args.csv}")
+    if args.issues_csv:
+        print(f"Wrote {args.issues_csv}")
     if args.markdown:
         write_markdown(args.markdown, comparisons, rows, skipped)
         print(f"Wrote {args.markdown}")
