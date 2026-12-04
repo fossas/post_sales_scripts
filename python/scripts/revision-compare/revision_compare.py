@@ -221,7 +221,12 @@ def report_projects(comparisons: List[Dict], skipped: List[Dict]) -> List[Dict]:
     seen: Dict[str, None] = {}
     for item in comparisons + skipped:
         seen.setdefault(item["project"], None)
-    return [{"id": loc, "title": project_titles.get(loc) or loc} for loc in seen]
+    return [{"id": loc, "title": project_titles.get(loc) or loc, "url": project_url(loc)} for loc in seen]
+
+
+def project_url(locator: str) -> str:
+    """The project's page in the FOSSA app."""
+    return f"{FOSSA_API.removesuffix('/api')}/projects/{enc(locator)}"
 
 REVISIONS_PAGE = 1000  # the revisions endpoint's maximum count, applied per ref
 
@@ -626,7 +631,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         f"- **Range:** {meta['start']} → {meta['end']}",
         f"- **Mode:** {meta['mode']}",
         f"- **Project{'s' if len(projects) != 1 else ''}:** " + (", ".join(
-            md_cell(p["title"]) + (f" (`{md_cell(p['id'])}`)" if p["title"] != p["id"] and len(projects) == 1 else "")
+            f"[{md_cell(p['title'])}]({p['url']})" + (f" (`{md_cell(p['id'])}`)" if p["title"] != p["id"] and len(projects) == 1 else "")
             for p in projects[:5]) + (f" and {len(projects) - 5} more" if len(projects) > 5 else "") or "none"),
         f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
         *([f"- **Issues:** {issue_totals}"] if args.issues else []),
@@ -668,7 +673,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         by_ref.setdefault((c["project"], c["branch"]), []).append(c)
     for (project, branch), comps in by_ref.items():
         title = project_titles.get(project) or project
-        heading = md_cell(title) + (f" (`{md_cell(project)}`)" if title != project else "")
+        heading = f"[{md_cell(title)}]({project_url(project)})" + (f" (`{md_cell(project)}`)" if title != project else "")
         out += [f"## {heading} — `{branch}`", ""]
         out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}"
                 + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "") for c in comps]
@@ -834,13 +839,16 @@ const pkg = r => `${esc(r.name)}<div class="sub">${esc(r.package)}</div>`;
 const m = DATA.meta;
 const titles = Object.fromEntries(DATA.projects.map(p => [p.id, p.title]));
 const projectName = loc => titles[loc] || loc;
+const urls = Object.fromEntries(DATA.projects.map(p => [p.id, p.url]));
+const projectLink = (loc, text) => (urls[loc] || "").startsWith("https://")
+  ? `<a href="${esc(urls[loc])}" target="_blank" rel="noopener">${text}</a>` : text;
 const projectLabel = p => p.title !== p.id
-  ? `${esc(p.title)} <span class="sub-inline">${esc(p.id)}</span>` : esc(p.id);
+  ? `${projectLink(p.id, esc(p.title))} <span class="sub-inline">${esc(p.id)}</span>` : projectLink(p.id, esc(p.id));
 if (DATA.projects.length === 1) {
   document.getElementById("project").innerHTML = `Project: ${projectLabel(DATA.projects[0])}`;
   document.title = `${DATA.projects[0].title} · ${document.title}`;
 } else if (DATA.projects.length > 1) {
-  const shown = DATA.projects.slice(0, 5).map(p => esc(p.title)).join(", ");
+  const shown = DATA.projects.slice(0, 5).map(p => projectLink(p.id, esc(p.title))).join(", ");
   const more = DATA.projects.length > 5 ? ` and ${DATA.projects.length - 5} more` : "";
   document.getElementById("project").innerHTML = `Projects (${DATA.projects.length}): ${shown}${more}`;
 }
@@ -933,7 +941,8 @@ function render() {
         · ${esc(c.summary)}${withIssues(c)} · showing ${rows.length}</summary>${issueBody}${body}</details>`;
     }).join("");
     const projTitle = projectName(proj) !== proj
-      ? `${esc(projectName(proj))} <span class="sub-inline">${esc(proj)}</span>` : esc(proj);
+      ? `${projectLink(proj, esc(projectName(proj)))} <span class="sub-inline">${esc(proj)}</span>`
+      : projectLink(proj, esc(proj));
     return `<h2>${projTitle} — <code>${esc(branch)}</code></h2><div class="timeline">${timeline}</div>${sections}`;
   }).join("");
   document.getElementById("groups").innerHTML = html || `<div class="empty">No comparisons in range.</div>`;
