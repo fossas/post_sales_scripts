@@ -155,9 +155,16 @@ per package **version**, so an issue that survives a version bump is reported as
 left its 13 CVEs in place; FOSSA's compare counts them as remediated and re-introduced,
 whereas this script reports them as `carried_over`, not fixed.
 
-Only **active** issues count (`status=active`): an issue ignored in FOSSA is left out of both
-revisions, so ignoring one shows it as `fixed`. If a revision's issues can't be fetched, that
-comparison keeps its component rows, gets no issue rows, and is listed under *Not compared*.
+Only **active** issues count (`status=active`); ignored issues are left out of each revision.
+So an issue that is active in the older revision but ignored in the newer one shows as `fixed`,
+while an issue ignored in both revisions produces no row at all.
+
+If a revision's issues can't be fetched (a network or API error, or FOSSA answering HTTP 202
+because the revision's issue data is still being built), that comparison keeps its component
+rows, gets no issue rows, and is listed under *Not compared*. If that happens for every
+comparison, the issue CSV is not written (an existing one is kept) and the script exits 1.
+An authentication failure (401, or a push-only token) is different: it stops the whole run
+before anything is written.
 
 A package with an issue in several versions at once is matched version by version: versions
 on both sides are `unchanged`, the remaining old and new versions are paired in version order
@@ -206,6 +213,16 @@ purl mapping: `mvn`→`maven`, `npm`, `pip`→`pypi`, `gem`, `go`→`golang`, `n
 `cargo`, `comp`→`composer`, `pod`→`cocoapods`, `hex`, `pub`, `conda`, `hackage`, `swift`;
 `git+github.com/...`→`pkg:github`, other `git` hosts→`pkg:generic` with `vcs_url`.
 Other fetchers (e.g. `archive`, `url`, `user`) get an empty purl.
+
+## Tests
+
+`test_revision_compare.py` covers the comparison logic and output rules with the FOSSA API
+stubbed out, so it needs no token or network. It uses only the standard library:
+
+```bash
+cd python/scripts/revision-compare
+python3 -m unittest -v test_revision_compare
+```
 
 ## API findings
 

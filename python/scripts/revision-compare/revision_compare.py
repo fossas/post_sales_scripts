@@ -170,6 +170,10 @@ def load_api_key() -> str:
     return key
 
 
+class NotReady(ValueError):
+    """FOSSA answered 202: the data is still being built, so the (empty) body is not a result."""
+
+
 def fossa_get(path: str, params: Optional[Dict] = None) -> Dict:
     resp = _session.get(f"{FOSSA_API}{path}", params=params, timeout=120)
     if resp.status_code == 403 and "push-only" in resp.text:
@@ -177,6 +181,12 @@ def fossa_get(path: str, params: Optional[Dict] = None) -> Dict:
     if resp.status_code == 401:
         sys.exit("FOSSA rejected the token (401 Unauthorized). Check FOSSA_API_KEY.")
     resp.raise_for_status()
+    if resp.status_code == 202:
+        try:
+            message = resp.json().get("message")
+        except ValueError:
+            message = None
+        raise NotReady(f"FOSSA is still building this data (HTTP 202{': ' + message if message else ''})")
     return resp.json()
 
 
@@ -523,6 +533,11 @@ def compare_issue(key: IssueKey, a: Optional[Dict], b: Optional[Dict]) -> Option
     }
 
 
+def version_key(version: str) -> List[Tuple[int, object]]:
+    """Natural sort key, so "9" sorts before "10" and "2.10.0" after "2.9.1"."""
+    return [(0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", version) if part]
+
+
 def diff_issues(old: Dict[IssueKey, Dict[str, Dict]], new: Dict[IssueKey, Dict[str, Dict]]) -> List[Dict]:
     """Issue change rows, sorted by change then severity.
 
@@ -534,9 +549,9 @@ def diff_issues(old: Dict[IssueKey, Dict[str, Dict]], new: Dict[IssueKey, Dict[s
     for key in sorted(old.keys() | new.keys()):
         a_versions, b_versions = old.get(key, {}), new.get(key, {})
         both = a_versions.keys() & b_versions.keys()
-        a_rest = [a_versions[v] for v in sorted(a_versions.keys() - both)]
-        b_rest = [b_versions[v] for v in sorted(b_versions.keys() - both)]
-        matched = [(a_versions[v], b_versions[v]) for v in sorted(both)] + list(zip(a_rest, b_rest))
+        a_rest = [a_versions[v] for v in sorted(a_versions.keys() - both, key=version_key)]
+        b_rest = [b_versions[v] for v in sorted(b_versions.keys() - both, key=version_key)]
+        matched = [(a_versions[v], b_versions[v]) for v in sorted(both, key=version_key)] + list(zip(a_rest, b_rest))
         matched += [(a, None) for a in a_rest[len(b_rest):]] + [(None, b) for b in b_rest[len(a_rest):]]
         rows += [row for row in (compare_issue(key, a, b) for a, b in matched) if row]
     return sorted(rows, key=lambda r: (ISSUE_CHANGE_ORDER.index(r["change"]), severity_rank(r["severity"]),
@@ -604,6 +619,11 @@ def md_cell(value: str) -> str:
     return (value or "").replace("|", "\\|").replace("\n", " ")
 
 
+def md_link_text(value: str) -> str:
+    """Text safe inside a Markdown link label: no nested links, emphasis or HTML from API-supplied titles."""
+    return re.sub(r"([\\`*_\[\]<>()!|])", r"\\\1", (value or "").replace("\n", " "))
+
+
 def md_from_to(a: str, b: str) -> str:
     a, b = md_cell(a).replace(";", ", "), md_cell(b).replace(";", ", ")
     return (a or "—") if a == b else f"{a or '—'} → {b or '—'}"
@@ -631,7 +651,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         f"- **Range:** {meta['start']} → {meta['end']}",
         f"- **Mode:** {meta['mode']}",
         f"- **Project{'s' if len(projects) != 1 else ''}:** " + (", ".join(
-            f"[{md_cell(p['title'])}]({p['url']})" + (f" (`{md_cell(p['id'])}`)" if p["title"] != p["id"] and len(projects) == 1 else "")
+            f"[{md_link_text(p['title'])}]({p['url']})" + (f" (`{md_cell(p['id'])}`)" if p["title"] != p["id"] and len(projects) == 1 else "")
             for p in projects[:5]) + (f" and {len(projects) - 5} more" if len(projects) > 5 else "") or "none"),
         f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
         *([f"- **Issues:** {issue_totals}"] if args.issues else []),
@@ -673,7 +693,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         by_ref.setdefault((c["project"], c["branch"]), []).append(c)
     for (project, branch), comps in by_ref.items():
         title = project_titles.get(project) or project
-        heading = f"[{md_cell(title)}]({project_url(project)})" + (f" (`{md_cell(project)}`)" if title != project else "")
+        heading = f"[{md_link_text(title)}]({project_url(project)})" + (f" (`{md_cell(project)}`)" if title != project else "")
         out += [f"## {heading} — `{branch}`", ""]
         out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}"
                 + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "") for c in comps]
@@ -971,7 +991,9 @@ def write_html(path: str, comparisons: List[Dict], rows: List[Dict], skipped: Li
                          **({"issue_summary": fmt_issue_counts(c["issue_counts"])} if args.issues else {})}
                         for c in comparisons],
     }
-    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    # Escape <, > and & so no API-supplied text (titles, names) can end or confuse the inline script.
+    payload = (json.dumps(data, ensure_ascii=False)
+               .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
     with open(path, "w", encoding="utf-8") as f:
         f.write(HTML_TEMPLATE.replace("__TITLE__", report_title()).replace("__DATA__", payload))
 
@@ -1140,7 +1162,12 @@ def main(argv: Optional[List[str]] = None):
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
             writer.writerows({k: csv_safe(v) for k, v in row.items() if k in CSV_FIELDS} for row in rows)
-    if args.issues_csv:
+    # Like the guard above, for issues alone: if no comparison's issues could be fetched, keep
+    # any existing issue CSV rather than replacing it with an empty one, and exit 1 at the end.
+    issues_failed = args.issues and comparisons and all(c.get("issue_counts") is None for c in comparisons)
+    if issues_failed:
+        print("  ! No issues could be fetched for any comparison; the issue CSV was not written.", file=sys.stderr)
+    if args.issues_csv and not issues_failed:
         with open(args.issues_csv, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=ISSUE_CSV_FIELDS)
             writer.writeheader()
@@ -1158,7 +1185,7 @@ def main(argv: Optional[List[str]] = None):
           + (f", {len(skipped)} skipped (see warnings)" if skipped else ""))
     if args.csv:
         print(f"Wrote {args.csv}")
-    if args.issues_csv:
+    if args.issues_csv and not issues_failed:
         print(f"Wrote {args.issues_csv}")
     if args.markdown:
         write_markdown(args.markdown, comparisons, rows, skipped)
@@ -1166,6 +1193,8 @@ def main(argv: Optional[List[str]] = None):
     if args.html:
         write_html(args.html, comparisons, rows, skipped)
         print(f"Wrote {args.html}")
+    if issues_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
