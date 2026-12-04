@@ -80,6 +80,9 @@ python3 revision_compare.py --start 2026-12-01 --all-projects \
   --html report.html --markdown report.md
 ```
 
+- Both reports show the project's FOSSA title at the top (or the first five titles when a run
+  covers several projects), and use titles in their project headings. If a title can't be
+  looked up, the project locator is shown instead.
 - **HTML**: a single self-contained file (no external assets) with totals per change type,
   a *License changes* section, and per project/branch a revision timeline plus one
   collapsible, sortable table per comparison. Filter by project, change type, or search by

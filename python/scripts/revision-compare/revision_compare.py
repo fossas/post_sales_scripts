@@ -202,6 +202,27 @@ def get_projects() -> List[Dict]:
         page += 1
 
 
+
+# Project locator -> title as shown in the FOSSA UI; filled in by main(), used by the reports.
+project_titles: Dict[str, str] = {}
+
+
+def lookup_project_title(locator: str) -> Optional[str]:
+    """The project's FOSSA title, or None when it can't be looked up (the reports then show the locator)."""
+    try:
+        data = fossa_get("/v2/projects", {"locators[]": locator, "count": 5})
+    except (requests.RequestException, ValueError):
+        return None
+    return next((p.get("title") for p in data.get("projects") or [] if p.get("id") == locator), None)
+
+
+def report_projects(comparisons: List[Dict], skipped: List[Dict]) -> List[Dict]:
+    """The projects a report covers, as {id, title}, in first-seen order."""
+    seen: Dict[str, None] = {}
+    for item in comparisons + skipped:
+        seen.setdefault(item["project"], None)
+    return [{"id": loc, "title": project_titles.get(loc) or loc} for loc in seen]
+
 REVISIONS_PAGE = 1000  # the revisions endpoint's maximum count, applied per ref
 
 
@@ -596,6 +617,7 @@ def issue_sort_key(row: Dict) -> Tuple:
 
 
 def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped: List[Dict]) -> None:
+    projects = report_projects(comparisons, skipped)
     meta = report_meta(comparisons, rows)
     issue_totals = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in meta.get("issue_totals", {}).items())
     out = [
@@ -603,6 +625,9 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         "",
         f"- **Range:** {meta['start']} → {meta['end']}",
         f"- **Mode:** {meta['mode']}",
+        f"- **Project{'s' if len(projects) != 1 else ''}:** " + (", ".join(
+            md_cell(p["title"]) + (f" (`{md_cell(p['id'])}`)" if p["title"] != p["id"] and len(projects) == 1 else "")
+            for p in projects[:5]) + (f" and {len(projects) - 5} more" if len(projects) > 5 else "") or "none"),
         f"- **Projects:** {meta['projects']}, **comparisons:** {meta['comparisons']}",
         *([f"- **Issues:** {issue_totals}"] if args.issues else []),
         f"- **Generated:** {meta['generated']} by revision_compare.py {meta['version']}",
@@ -642,7 +667,9 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
     for c in comparisons:
         by_ref.setdefault((c["project"], c["branch"]), []).append(c)
     for (project, branch), comps in by_ref.items():
-        out += [f"## {md_cell(project)} — `{branch}`", ""]
+        title = project_titles.get(project) or project
+        heading = md_cell(title) + (f" (`{md_cell(project)}`)" if title != project else "")
+        out += [f"## {heading} — `{branch}`", ""]
         out += [f"- `{short(c['from_revision'])}` → `{short(c['to_revision'])}`: {fmt_counts(c['counts'])}"
                 + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "") for c in comps]
         out.append("")
@@ -757,6 +784,8 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 a { color: var(--depth); }
 .arrow { color: var(--muted); }
 .empty { color: var(--muted); padding: 12px; }
+.project { font-size: 16px; font-weight: 600; margin: 2px 0 4px; }
+.sub-inline { color: var(--muted); font-size: 12px; font-weight: 400; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 details.skipped { border: 0; background: transparent; margin: 0; }
 details.skipped > summary { background: transparent; padding: 0; border-radius: 0; }
 details.skipped[open] > summary { border-bottom: 0; }
@@ -772,6 +801,7 @@ details.skipped > summary .meta { display: block; margin: 0 0 8px; }
 <body>
 <main>
 <h1>__TITLE__</h1>
+<div class="project" id="project"></div>
 <div class="meta" id="meta"></div>
 <div class="cards-label" id="cards-label" hidden>Components</div>
 <div class="cards" id="cards"></div>
@@ -802,6 +832,18 @@ const issueLink = r => (r.url || "").startsWith("https://")
   ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.issue)}</a>` : esc(r.issue);
 const pkg = r => `${esc(r.name)}<div class="sub">${esc(r.package)}</div>`;
 const m = DATA.meta;
+const titles = Object.fromEntries(DATA.projects.map(p => [p.id, p.title]));
+const projectName = loc => titles[loc] || loc;
+const projectLabel = p => p.title !== p.id
+  ? `${esc(p.title)} <span class="sub-inline">${esc(p.id)}</span>` : esc(p.id);
+if (DATA.projects.length === 1) {
+  document.getElementById("project").innerHTML = `Project: ${projectLabel(DATA.projects[0])}`;
+  document.title = `${DATA.projects[0].title} · ${document.title}`;
+} else if (DATA.projects.length > 1) {
+  const shown = DATA.projects.slice(0, 5).map(p => esc(p.title)).join(", ");
+  const more = DATA.projects.length > 5 ? ` and ${DATA.projects.length - 5} more` : "";
+  document.getElementById("project").innerHTML = `Projects (${DATA.projects.length}): ${shown}${more}`;
+}
 
 document.getElementById("meta").textContent =
   `${m.start} → ${m.end} · ${m.mode} comparisons · ${m.projects} project(s), ${m.comparisons} comparison(s) · generated ${m.generated} by revision_compare.py ${m.version}`;
@@ -841,7 +883,7 @@ if (licRows.length) {
 
 const projects = [...new Set(DATA.comparisons.map(c => c.project))];
 const fProject = document.getElementById("f-project");
-projects.forEach(p => fProject.insertAdjacentHTML("beforeend", `<option>${esc(p)}</option>`));
+projects.forEach(p => fProject.insertAdjacentHTML("beforeend", `<option value="${esc(p)}">${esc(projectName(p))}</option>`));
 const changeTypes = Object.keys(m.totals).filter(k => m.totals[k]);
 document.getElementById("f-changes").innerHTML = changeTypes.map(k =>
   `<label><input type="checkbox" value="${k}" ${k === "unchanged" ? "" : "checked"}> ${badge(k)}</label>`).join(" ");
@@ -890,7 +932,9 @@ function render() {
         <span class="arrow">(${esc(c.from_date.slice(0, 16).replace("T", " "))} → ${esc(c.to_date.slice(0, 16).replace("T", " "))})</span>
         · ${esc(c.summary)}${withIssues(c)} · showing ${rows.length}</summary>${issueBody}${body}</details>`;
     }).join("");
-    return `<h2>${esc(proj)} — <code>${esc(branch)}</code></h2><div class="timeline">${timeline}</div>${sections}`;
+    const projTitle = projectName(proj) !== proj
+      ? `${esc(projectName(proj))} <span class="sub-inline">${esc(proj)}</span>` : esc(proj);
+    return `<h2>${projTitle} — <code>${esc(branch)}</code></h2><div class="timeline">${timeline}</div>${sections}`;
   }).join("");
   document.getElementById("groups").innerHTML = html || `<div class="empty">No comparisons in range.</div>`;
   document.querySelectorAll("th[data-k]").forEach(th => th.onclick = () => {
@@ -912,6 +956,7 @@ def write_html(path: str, comparisons: List[Dict], rows: List[Dict], skipped: Li
     data = {
         "meta": report_meta(comparisons, rows),
         "skipped": skipped,
+        "projects": report_projects(comparisons, skipped),
         "comparisons": [{**{k: v for k, v in c.items() if k != "counts"},
                          "summary": fmt_counts(c["counts"]),
                          **({"issue_summary": fmt_issue_counts(c["issue_counts"])} if args.issues else {})}
@@ -957,10 +1002,16 @@ def main(argv: Optional[List[str]] = None):
 
     if args.project:
         project_locators = args.project
+        for loc in project_locators:
+            title = lookup_project_title(loc)
+            if title:
+                project_titles[loc] = title
     else:
         # No pre-filter on lastAnalyzed: it only reflects the project's default branch,
         # so it would hide projects whose other branches have revisions in range.
-        project_locators = [p["id"] for p in get_projects()]
+        projects = get_projects()
+        project_titles.update({p["id"]: p["title"] for p in projects if p.get("title")})
+        project_locators = [p["id"] for p in projects]
         print(f"Checking {len(project_locators)} project(s)")
 
     dep_cache: Dict[str, Optional[Dict[str, Dict[str, Dict]]]] = {}
