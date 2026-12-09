@@ -1,1 +1,7 @@
 reports/
+.env*
+*reports*/
+*.zip
+*.tgz
+*.tar
+*.gz
