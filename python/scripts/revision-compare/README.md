@@ -31,7 +31,7 @@ are compared too, and reported as **new**, **fixed** or **carried over** (see [I
 ## Usage
 
 A project scope is required: exactly one of `--project`, `--title` or `--all-projects`.
-At least one output is required: `--csv`, `--issues-csv`, `--html` and/or `--markdown` (there is no default).
+At least one output is required: `--csv`, `--issues-csv`, `--html`, `--markdown` and/or `--output-dir` (there is no default).
 Running the script with no options prints the help and exits.
 
 ```bash
@@ -50,6 +50,13 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclini
 # Same, plus the issues that were introduced, fixed or carried over
 python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclinic --summary \
   --issues-csv issues.csv --html report.html
+
+# A folder with an org summary and one report per project
+python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --all-projects --issues --output-dir reports
+
+# Org-wide: each project's default branch plus its 2 most recently scanned other branches,
+# with single-scan branches reported as an inventory
+python3 revision_compare.py --all-projects --max-branches 3 --baseline --issues --output-dir reports
 ```
 
 | Option | Description |
@@ -59,17 +66,62 @@ python3 revision_compare.py --start 2026-12-01 --end 2026-12-31 --title petclini
 | `--project` | Project locator, e.g. `custom+<orgId>/my-project`. Repeatable. |
 | `--title` | Projects whose title contains this text. |
 | `--all-projects` | All projects in the organization. |
+| `--skip-project` | Skip projects whose locator or title matches this glob, e.g. `--skip-project 'git+github.com/org/slow-repo'` or `--skip-project 'Legacy *'`. Repeatable. Useful for projects FOSSA is slow to answer for, which can otherwise hold a run up for minutes. Skipped projects are listed under *Not compared*. |
 | `--branch` | Only these branches. Repeatable. Default: all branches. |
-| `--include-tags` | Also compare revisions on tags (branches only by default). |
-| `--summary` | One diff per branch: the state at `--start` (last revision before it, else the first in range) vs the last revision in range. Intermediate churn is collapsed. Alias: `--boundary`. |
-| `--no-baseline` | Don't use the last revision *before* `--start` as the baseline. |
+| `--default-branch` | Only compare each project's default branch (as set in FOSSA). Recommended for org-wide runs: feature branches mostly repeat the same changes and multiply API calls. A project whose default branch is unknown is listed under *Not compared*. Not with `--branch`. |
+| `--max-branches N` | Compare each project's default branch plus up to N−1 other branches, most recently scanned first (see [Branch selection](#branch-selection)). `--max-branches 1` is the default branch only. Not with `--branch` or `--default-branch`. |
+| `--exclude-branch GLOB` | With `--max-branches`: skip non-default branches matching this glob. Repeatable. Replaces the default excludes `copilot/*`, `dependabot/*`, `renovate/*`. |
+| `--no-default-excludes` | With `--max-branches`: don't skip the default excludes. |
+| `--include-tags` | Also compare revisions on tags (branches only by default). Ignored with `--max-branches`. |
+| `--summary` | One diff per branch: the state at `--start` (last revision before it, else the first in range) vs the last revision in range, skipping empty scans at either end. Intermediate churn is collapsed. Alias: `--boundary`. |
+| `--no-baseline` | Don't use the last revision *before* `--start` as the baseline. (Unrelated to `--baseline`.) |
+| `--baseline` | For a branch with a single analysed revision, report that revision's components (and, with `--issues`, its active issues) as `change=baseline` rows instead of nothing (see [Baseline](#baseline-single-scan-branches)). |
 | `--include-unchanged` | Also write a row with `change=unchanged` for components present and unchanged in both revisions, giving the full component list. With `--issues`, the same applies to issues. |
 | `--issues` | Also compare the active FOSSA issues of the same revisions (see [Issues](#issues)). Adds issue sections to the HTML and Markdown reports and issue counts to the console. |
 | `--csv` | Write the changes as CSV (see [Output](#output)). |
 | `--issues-csv` | Write the issue changes as CSV (see [Issues](#issues)). Implies `--issues`. |
 | `--html` | Also write a self-contained HTML report (see [Reports](#reports)). |
 | `--markdown` | Also write a Markdown report (see [Reports](#reports)). |
-| `--json-dir` | Also save the raw dependency list of each revision the run fetched and compared, as JSON (one file per revision, named after its locator plus a short hash). Revisions that were not compared get no snapshot, e.g. intermediate revisions with `--summary`. |
+| `--output-dir` | Write a folder of reports: an org summary, the combined CSVs and an HTML and Markdown report per project (see [Output folder](#output-folder)). Can be combined with the other outputs. |
+| `--json-dir` | Also save the raw dependency list of each revision the run fetched and compared, as JSON (one file per revision, named after its locator plus a short hash). Revisions that were not compared get no snapshot, e.g. intermediate revisions with `--summary` or empty scans. |
+
+### Baseline (single-scan branches)
+
+A comparison needs two analysed revisions on the same branch. In some organizations most
+branches have only one analysed scan (e.g. one scan per pull-request branch), so a run reports
+nothing for them. With `--baseline`, such a branch gets one **baseline** comparison instead:
+
+- It applies when, after the date range and `--no-baseline` rules, the branch has exactly one
+  analysed revision to compare. Branches with two or more are diffed as usual, with no baseline row.
+- One row per component (one per version when several are installed side by side), with
+  `change=baseline`, the `from_*` columns empty and `to_version`, `to_licenses`, `to_depth` filled.
+- With `--issues`, one row per active issue of that revision, with `change=baseline`. The
+  missing-issue-baseline rule (see [Issues](#issues)) doesn't apply.
+
+These rows are an **inventory, not changes**: what the branch uses, not what it changed. The
+reports label the comparison *baseline (single scan): `<revision>`*, count baseline rows apart
+from the change totals, and in the [org summary](#output-folder) group them as *in use (baseline)*,
+which shows which packages are in use across most projects. Without `--baseline` nothing changes.
+
+### Branch selection
+
+`--max-branches N` limits each project to its default branch plus up to N−1 other branches:
+
+1. The default branch (as set in FOSSA) is always compared, if it has revisions.
+2. The remaining N−1 slots go to the other branches, most recently scanned first (by the
+   `createdAt` of the branch's latest revision; ties in name order).
+3. Only branches with something to compare take a slot: two or more analysed revisions to
+   compare (the date range and `--no-baseline` rules apply), or one with `--baseline`.
+4. Branches matching an exclude glob never take a slot. The defaults are `copilot/*`,
+   `dependabot/*` and `renovate/*` (bot branches that mostly repeat the default branch's changes).
+   `--exclude-branch GLOB` (repeatable) replaces them; `--no-default-excludes` drops them. Globs
+   use shell-style matching (`fnmatch`), are case-sensitive, and `*` also matches `/`. The
+   default branch is never excluded.
+
+If a project's default branch is unknown, its N most recent usable branches are compared and a
+*Not compared* note says so. Branches are selected from the one revisions listing per project,
+so dependencies and issues are only fetched for the selected branches (a selected branch that turns out
+to hold only empty scans still uses its slot). Tags are not considered.
 
 ### Reports
 
@@ -83,7 +135,7 @@ python3 revision_compare.py --start 2026-12-01 --all-projects \
 - Both reports show the project's FOSSA title at the top (or the first five titles when a run
   covers several projects), and use titles in their project headings, each linked to the project's page in FOSSA. If a title can't be
   looked up, the project locator is shown instead. With `--project`, that is one extra
-  `/v2/projects` request per project, made only when `--html` or `--markdown` is requested.
+  `/v2/projects` request per project, made only when `--html`, `--markdown` or `--output-dir` is requested.
 - **HTML**: a single self-contained file (no external assets) with totals per change type,
   a *License changes* section, and per project/branch a revision timeline plus one
   collapsible, sortable table per comparison. Filter by project, change type, or search by
@@ -96,6 +148,70 @@ With `--issues`, both reports also get issue totals, a *New issues* table (all n
 most severe first) and, per comparison, an *Issues* table above the component table, with
 each issue linked to FOSSA. In the HTML report the search also matches issues (CVE, package);
 the change-type filter applies to components only.
+
+### Output folder
+
+`--output-dir DIR` writes one folder per run, for sharing or browsing many projects at once:
+
+```text
+reports/
+├── index.html           org summary (self-contained, light and dark mode)
+├── index.md             the same summary in Markdown
+├── changes.csv          all component changes (same columns as --csv)
+├── issues.csv           all issue changes (with --issues; same columns as --issues-csv)
+└── projects/
+    ├── payments-api-1a2b3c4d.html   the HTML report for one project
+    └── payments-api-1a2b3c4d.md     the Markdown report for one project
+```
+
+`DIR` is created if needed. Files with these names are overwritten; other files in the folder
+are left alone (so reports of projects from an earlier run stay until you remove them).
+
+The **index** lists, top to bottom:
+
+1. Org totals per component change type (and per issue change with `--issues`), plus, with
+   `--baseline`, separate *Baseline* totals of components and issues. Counted once per project:
+   see below.
+2. **Projects**: every project checked, with its comparisons and counts per change type (and
+   new / fixed / carried-over issues). Each title links to the project's report and to FOSSA.
+   Projects with no comparisons show *no changes in range*, or *not compared* if something of
+   theirs was skipped; informational notes alone (see below) don't make a project *not compared*.
+   A project with comparisons and skipped entries shows *N not compared* under its title, counting
+   skipped entries only. Sorted by total changes; click a header to sort, or search by title.
+   With `--baseline`, a *Baseline* column (and *Baseline issues* with `--issues`); baseline rows
+   don't count as changes.
+3. **Across projects**: component changes grouped by package and change type, with the number
+   of projects affected and the version transition (the only one, else the most common, else
+   *several*). Changes that hit the most projects come first; the first 50 groups are shown
+   (HTML: *Show all*; Markdown: top 50 only). With `--baseline`, *in use (baseline)* groups list
+   the packages of single-scan branches by number of projects: in HTML mixed in, with a filter
+   for changes or baseline only; in Markdown as a separate top-50 table.
+4. **License changes** across the org, if any.
+5. With `--issues`, **New issues** across the org, most severe first.
+6. **Not compared**: everything skipped (collapsed by default in HTML), then the
+   informational notes, tagged *note* (Markdown: a *Notes* table). Notes leave nothing out of
+   the report: unanalysed revisions and empty scans ignored, an unresolved baseline replaced
+   by an older one, or `--max-branches` falling back to the most recent branches. With notes
+   only, the section is titled *Notes*. The same split applies to the per-project and
+   single-file reports.
+
+**Counted once per project.** In the index (totals, projects table, *Across projects*, license
+changes and new issues), a change found on several branches of the same project counts once:
+components are matched on project, package, change and from/to version; issues on project,
+category, issue, package, change and from/to version. The license and new-issue tables list
+every branch the change was seen on. Because the match ignores the branch and revisions, the
+same change recurring on one branch (e.g. a bump reverted and redone) also counts once there.
+The per-project reports, `changes.csv` and `issues.csv` keep every row. So a project report can show a larger total than the index (e.g. 23 updates found on 3 branches are 69 rows there, but 23 in the index); when that happens, the project report also states the unique count, e.g. *"69 change rows across 3 branches · 23 unique"*.
+
+A per-project report is written for every project with at least one comparison or skipped
+entry (informational notes don't count), and links back to the index. Its file name (slug) is the project title (else its
+locator) lowercased, with every run of characters other than `a-z 0-9 . _ -` replaced by `-`,
+trimmed and cut to 60 characters, then `-` and the first 8 hex digits of the SHA-256 of the
+locator. The hash keeps names unique when titles clash and stable across runs.
+
+The failure rules are the same as for the single files: if failures leave nothing to compare,
+nothing is written to `DIR`; if no comparison's issues could be fetched, `issues.csv` is not
+written (an existing one is kept) and the script exits 1.
 
 ### How it works
 
@@ -110,18 +226,31 @@ the change-type filter applies to components only.
    match components by locator without version, and write one CSV row per change.
    A component with several kinds of change (e.g. version and depth) gets one row per kind.
 
-Unresolved revisions (still being analyzed) are left out and the chain bridges them: with
-revisions A, B (unresolved), C the comparison is A → C. Each one is listed in a warning and in
-the reports' *Not compared* section. The same applies to the baseline: if the last revision
+Unresolved revisions are left out and the chain bridges them: with revisions A, B
+(unresolved), C the comparison is A → C. In practice most of these are commits FOSSA recorded but
+never analysed (no dependencies, no scan), so each branch reports them as a single count under
+*Not compared* rather than listing every revision. The same applies to the baseline: if the last revision
 before `--start` is unresolved, the newest resolved revision before it becomes the baseline,
-and a *Not compared* entry says which one was used.
+and a *Not compared* note says which one was used.
+
+**Empty scans** are bridged the same way. A resolved revision whose complete dependency list is
+empty (0 dependencies, typically a failed or incomplete analysis) would otherwise show every
+component as removed, then re-added: e.g. a branch whose first scan has 0 dependencies and whose
+last has 1,481 would report 1,481 components added. Empty scans are left out of the chain: with
+A, B (empty), C the comparison is A → C, and each branch gets one note with the count,
+*N empty scan(s) (0 dependencies) ignored*. With `--summary` the endpoints are the first and last
+non-empty revisions (only the revisions walked past at either end are fetched, so the count
+covers those). An empty baseline before `--start` is replaced by the newest non-empty revision
+before it (unless `--no-baseline`). With `--baseline`, a branch with a single non-empty revision
+gets its inventory; a branch with only empty scans gets nothing. Issues follow the components:
+an empty scan is not used for issue comparisons either. Empty scans are not failures.
 
 The dependencies endpoint has been seen to transiently return an **empty list** for a
 resolved revision, which would show up as every component removed and then re-added.
 A list shorter than the advertised total is retried (3 attempts); if it stays incomplete, the
 comparisons with that revision are **skipped** rather than reported with phantom changes,
 and listed under *Not compared*. An empty list is retried the same way, then accepted as a
-genuinely empty revision. If one project or comparison fails (network error, API error), it is skipped
+genuinely empty revision: an empty scan, ignored as described above. If one project or comparison fails (network error, API error), it is skipped
 the same way and the results gathered so far are still written. If failures leave nothing
 to compare, no output is written (existing reports and `--json-dir` snapshots are kept) and
 the script exits 1.
@@ -167,6 +296,13 @@ comparison, the issue CSV is not written (an existing one is kept) and the scrip
 An authentication failure (401, or a push-only token) is different: it stops the whole run
 before anything is written.
 
+**Missing issue baseline.** FOSSA may have no issue results for an older scan (seen on early
+scans: dependencies present, zero issues). If the older revision has no issues at all while the
+newer one has an issue on a component *at a version the older revision already had*, the
+comparison's issues are reported as *not compared* (listed under *Not compared*) instead of
+showing every issue as new. Its component changes are still reported. Issues on newly added
+components alone don't trigger this.
+
 A package with an issue in several versions at once is matched version by version: versions
 on both sides are `unchanged`, the remaining old and new versions are paired in version order
 as `carried_over`, and any left over are `fixed` / `new`.
@@ -177,7 +313,7 @@ Issue CSV (`--issues-csv`, same formula escaping as the component CSV):
 |---|---|
 | `project`, `branch`, `from_revision`, `to_revision`, `from_date`, `to_date` | As in the component CSV |
 | `category` | `vulnerability`, `licensing` or `quality` |
-| `change` | `new`, `fixed`, `carried_over`, or `unchanged` (only with `--include-unchanged`) |
+| `change` | `new`, `fixed`, `carried_over`, `unchanged` (only with `--include-unchanged`), or `baseline` (only with `--baseline`) |
 | `issue` | CVE id for vulnerabilities (else the `vulnId`); the issue type otherwise |
 | `title` | Vulnerability title; the license for licensing issues |
 | `severity`, `cvss` | Vulnerabilities only: `critical`, `high`, `medium`, `low` or `unknown`, and the CVSS score |
@@ -201,7 +337,7 @@ CVE-2025-48924 on `commons-lang3` 3.12.0 → 3.14.0); licensing 1 `new`
 |---|---|
 | `project`, `branch` | Project locator and branch (or `tag:<ref>`) |
 | `from_revision`, `to_revision`, `from_date`, `to_date` | The two revisions compared and their `createdAt` |
-| `change` | `added`, `removed`, `updated` (version), `license_changed`, `depth_changed` (direct ↔ transitive), or `unchanged` (only with `--include-unchanged`) |
+| `change` | `added`, `removed`, `updated` (version), `license_changed`, `depth_changed` (direct ↔ transitive), `unchanged` (only with `--include-unchanged`), or `baseline` (only with `--baseline`) |
 | `name` | Component title as shown in FOSSA |
 | `purl` | Package URL derived from the locator (new version; old version for `removed`) |
 | `package` | Locator without version, e.g. `mvn+org.apache.commons:commons-lang3` |
