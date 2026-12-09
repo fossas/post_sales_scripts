@@ -78,6 +78,31 @@ class ComponentDiffTest(ArgsMixin, unittest.TestCase):
         self.assertEqual(sorted((r["change"], r["package"]) for r in rows),
                          [("added", "npm+b"), ("removed", "npm+a")])
 
+    def test_pinned_plus_moving_version_is_updated(self):
+        # A lockfile keeping a pinned 1.35.0 next to a moving 1.43.x: the moving one is an update.
+        old = rc.index([dep("pip+boto3$1.35.0"), dep("pip+boto3$1.43.15")])
+        new = rc.index([dep("pip+boto3$1.35.0"), dep("pip+boto3$1.43.21")])
+        rows = rc.diff(old, new)
+        self.assertEqual([(r["change"], r["from_version"], r["to_version"]) for r in rows],
+                         [("updated", "1.43.15", "1.43.21")])
+
+    def test_extra_co_installed_version_is_added(self):
+        old = rc.index([dep("pip+pyjwt$2.13.0")])
+        new = rc.index([dep("pip+pyjwt$2.10.1"), dep("pip+pyjwt$2.13.0")])
+        rows = rc.diff(old, new)
+        self.assertEqual([(r["change"], r["from_version"], r["to_version"]) for r in rows],
+                         [("added", "", "2.10.1")])
+
+    def test_component_versions_accounted_for_exactly_once(self):
+        rc.args.include_unchanged = True
+        cases = [(("1", "2", "10"), ("2", "3")), (("1",), ("1", "2", "3")), (("4", "5"), ())]
+        for old_versions, new_versions in cases:
+            with self.subTest(old=old_versions, new=new_versions):
+                rows = rc.diff(rc.index([dep(f"npm+a${v}") for v in old_versions]),
+                               rc.index([dep(f"npm+a${v}") for v in new_versions]))
+                self.assertEqual(sorted(r["from_version"] for r in rows if r["from_version"]), sorted(old_versions))
+                self.assertEqual(sorted(r["to_version"] for r in rows if r["to_version"]), sorted(new_versions))
+
     def test_co_installed_versions_matched_by_version(self):
         old = rc.index([dep("npm+lodash$4.17.20"), dep("npm+lodash$3.10.1", depth=2)])
         new = rc.index([dep("npm+lodash$4.17.20")])

@@ -442,9 +442,17 @@ def diff(old: Dict[str, Dict[str, Dict]], new: Dict[str, Dict[str, Dict]]) -> Li
             b = next(iter(b_versions.values()), None)
             rows += compare(key, a, b)
         else:
-            # Several versions installed side by side: match them version by version.
-            for version in sorted(a_versions.keys() | b_versions.keys()):
-                rows += compare(key, a_versions.get(version), b_versions.get(version))
+            # Several versions installed side by side (e.g. a pinned 1.35.0 next to a moving
+            # 1.43.x). Identical versions match first; the remaining old and new versions are
+            # paired in version order as updates; only what is left over is removed / added.
+            both = a_versions.keys() & b_versions.keys()
+            a_rest = sorted(a_versions.keys() - both, key=version_key)
+            b_rest = sorted(b_versions.keys() - both, key=version_key)
+            pairs = [(v, v) for v in sorted(both, key=version_key)] + list(zip(a_rest, b_rest))
+            pairs += [(v, None) for v in a_rest[len(b_rest):]] + [(None, v) for v in b_rest[len(a_rest):]]
+            for a_ver, b_ver in pairs:
+                rows += compare(key, a_versions.get(a_ver) if a_ver else None,
+                                b_versions.get(b_ver) if b_ver else None)
     return rows
 
 # ============================================================
