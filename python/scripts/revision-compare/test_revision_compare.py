@@ -53,12 +53,31 @@ def read_csv(path):
 
 def run_main(argv):
     """Run main() quietly; return its exit code (0 when it returns normally)."""
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    return run_main_stderr(argv)[0]
+
+
+def run_main_stderr(argv):
+    """Run main() quietly; return its exit code and what it printed to stderr."""
+    err = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
         try:
             rc.main(argv)
         except SystemExit as e:
-            return 1 if isinstance(e.code, str) else (e.code or 0)
-    return 0
+            return (1 if isinstance(e.code, str) else (e.code or 0)), err.getvalue()
+    return 0, err.getvalue()
+
+
+def failing_once(results, error=None):
+    """A get_dependencies stub: results maps locator -> list; a locator in `error` raises on its first
+    call only (later calls return its entry), so a second fetch would give a different answer."""
+    failed = set()
+
+    def fetch(loc):
+        if loc in (error or ()) and loc not in failed:
+            failed.add(loc)
+            raise rc.requests.ConnectionError("down")
+        return results[loc]
+    return fetch
 
 
 class ArgsMixin:
@@ -103,6 +122,19 @@ class ComponentDiffTest(ArgsMixin, unittest.TestCase):
                                rc.index([dep(f"npm+a${v}") for v in new_versions]))
                 self.assertEqual(sorted(r["from_version"] for r in rows if r["from_version"]), sorted(old_versions))
                 self.assertEqual(sorted(r["to_version"] for r in rows if r["to_version"]), sorted(new_versions))
+
+    def test_versionless_locator_next_to_a_versioned_one(self):
+        # A versionless locator is indexed under the version '': it must match itself, not crash.
+        old = rc.index([dep("mvn+g:a"), dep("mvn+g:a$1")])
+        new = rc.index([dep("mvn+g:a"), dep("mvn+g:a$2")])
+        self.assertEqual([(r["change"], r["from_version"], r["to_version"]) for r in rc.diff(old, new)],
+                         [("updated", "1", "2")])
+        rc.args.include_unchanged = True
+        self.assertEqual(sorted((r["change"], r["from_version"], r["to_version"]) for r in rc.diff(old, new)),
+                         [("unchanged", "", ""), ("updated", "1", "2")])
+        rows = rc.diff(rc.index([dep("mvn+g:a"), dep("mvn+g:a$1")]), rc.index([dep("mvn+g:a$1")]))
+        self.assertEqual([(r["change"], r["from_version"], r["to_version"]) for r in rows if r["change"] != "unchanged"],
+                         [("removed", "", "")])
 
     def test_co_installed_versions_matched_by_version(self):
         old = rc.index([dep("npm+lodash$4.17.20"), dep("npm+lodash$3.10.1", depth=2)])
@@ -169,6 +201,27 @@ class IssueDiffTest(ArgsMixin, unittest.TestCase):
     def test_rows_sorted_by_change_then_severity(self):
         new = [vuln("CVE-L", "npm+a", "1", "low"), vuln("CVE-C", "npm+b", "1", "critical")]
         self.assertEqual([r["issue"] for r in self.diff([], new)], ["CVE-C", "CVE-L"])
+
+
+class OncePerProjectKeyTest(ArgsMixin, unittest.TestCase):
+    def test_different_license_transitions_stay_apart(self):
+        row = {"project": "custom+1/p", "package": "npm+a", "change": "license_changed",
+               "from_version": "1", "to_version": "1", "from_licenses": "MIT"}
+        rows = [{**row, "branch": "main", "to_licenses": "Apache-2.0"},
+                {**row, "branch": "dev", "to_licenses": "GPL-3.0"},
+                {**row, "branch": "rel", "to_licenses": "Apache-2.0"}]
+        once = rc.once_per_project(rows, rc.COMPONENT_ONCE_KEY)
+        self.assertEqual([(r["to_licenses"], r["branches"]) for r in once],
+                         [("Apache-2.0", ["main", "rel"]), ("GPL-3.0", ["dev"])])
+
+    def test_licensing_issues_for_different_licenses_stay_apart(self):
+        row = {"project": "custom+1/p", "category": "licensing", "issue": "policy_conflict", "package": "npm+a",
+               "change": "new", "from_version": "", "to_version": "1"}
+        rows = [{**row, "branch": "main", "title": "GPL-3.0"}, {**row, "branch": "main", "title": "AGPL-3.0"},
+                {**row, "branch": "dev", "title": "GPL-3.0"}]
+        once = rc.once_per_project(rows, rc.ISSUE_ONCE_KEY)
+        self.assertEqual([(r["title"], r["branches"]) for r in once],
+                         [("GPL-3.0", ["main", "dev"]), ("AGPL-3.0", ["main"])])
 
 
 class FetchTest(ArgsMixin, unittest.TestCase):
@@ -240,8 +293,8 @@ class MainOutputTest(ArgsMixin, unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def path(self, name):
-        return os.path.join(self.dir, name)
+    def path(self, *parts):
+        return os.path.join(self.dir, *parts)
 
     def test_unresolved_revision_is_bridged(self):
         revs = {"branch:main": [revision("custom+1/p$a", "2026-12-01T00:00:00Z"),
@@ -302,29 +355,107 @@ class MainOutputTest(ArgsMixin, unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("default branch unknown", read_text(self.path("r.md")))
 
+    def test_failed_default_branch_lookup_is_a_failure(self):
+        # A failed request is not "no default branch": nothing compared because of it, so nothing written.
+        write_text(self.path("o.csv"), "EXISTING")
+        for option in (["--default-branch"], ["--max-branches", "2"]):
+            with self.subTest(option=option), \
+                    mock.patch.object(rc, "fossa_get", side_effect=rc.requests.ConnectionError("timeout")), \
+                    mock.patch.object(rc, "get_revisions") as get_revs:
+                code, err = run_main_stderr(["--project", "custom+1/p", *option, "--csv", self.path("o.csv")])
+                self.assertNotEqual(code, 0)
+                self.assertEqual(get_revs.call_count, 0)
+                self.assertIn("could not look up the default branch", err)
+                self.assertEqual(read_text(self.path("o.csv")), "EXISTING")
+
     def test_default_branch_and_branch_are_exclusive(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             rc.parse_args(["--project", "p", "--csv", "x", "--default-branch", "--branch", "main"])
 
-    def test_missing_issue_baseline_is_not_compared(self):
-        # Same component version on both sides, no issues before, issues now: no baseline.
-        issues = {"custom+1/p$a": [], "custom+1/p$b": [vuln("CVE-1", "npm+a", "1")]}
+    def test_uncertain_issue_baseline_is_reported_and_flagged(self):
+        # Same component version on both sides, no issues before, issues now: the older scan may have
+        # no issue data in FOSSA, or it was clean. The issues are reported, the comparison flagged.
+        issues = {"custom+1/p$a": [], "custom+1/p$b": [vuln("CVE-1", "npm+a", "1"), vuln("CVE-2", "npm+b", "1")]}
         deps = {"custom+1/p$a": [dep("npm+a$1")], "custom+1/p$b": [dep("npm+a$1"), dep("npm+b$1")]}
         with mock.patch.object(rc, "get_issues", side_effect=lambda loc: issues[loc]), \
                 mock.patch.object(rc, "get_dependencies", side_effect=lambda loc: deps[loc]):
             code = run_main(["--project", "custom+1/p", "--issues-csv", self.path("i.csv"),
-                             "--markdown", self.path("r.md")])
+                             "--markdown", self.path("r.md"), "--html", self.path("r.html"),
+                             "--output-dir", self.path("out")])
         self.assertEqual(code, 0)
-        self.assertEqual(read_csv(self.path("i.csv")), [])
-        self.assertIn("issues not compared", read_text(self.path("r.md")))
+        self.assertEqual(sorted((r["issue"], r["change"]) for r in read_csv(self.path("i.csv"))),
+                         [("CVE-1", "new"), ("CVE-2", "new")])
+        md = read_text(self.path("r.md"))
+        self.assertIn("a → b: issue baseline uncertain: older scan a has no issues in FOSSA; "
+                      "'new' issues may already have existed", md.split("## Notes")[1])
+        self.assertNotIn("## Not compared", md)
+        self.assertIn("_Issue baseline uncertain: the older scan `a` has no issues in FOSSA", md)
+        self.assertIn("· issues +2 new · issue baseline uncertain", md)
+        _, data = html_data(self.path("r.html"))
+        self.assertEqual([c.get("issue_baseline_uncertain") for c in data["comparisons"]], [True])
+        self.assertEqual(data["meta"]["issue_totals"]["new"], 2)
+        _, index = html_data(self.path("out", "index.html"))
+        self.assertEqual([p.get("issue_baseline_uncertain") for p in index["projects"]], [1])
+        self.assertIn("issue baseline uncertain in 1 comparison(s)", read_text(self.path("out", "index.md")))
+
+    def test_issue_baseline_not_flagged_when_older_scan_has_issues(self):
+        issues = {"custom+1/p$a": [vuln("CVE-0", "npm+a", "1")], "custom+1/p$b": [vuln("CVE-1", "npm+a", "1")]}
+        deps = {"custom+1/p$a": [dep("npm+a$1")], "custom+1/p$b": [dep("npm+a$1")]}
+        with mock.patch.object(rc, "get_issues", side_effect=lambda loc: issues[loc]), \
+                mock.patch.object(rc, "get_dependencies", side_effect=lambda loc: deps[loc]):
+            run_main(["--project", "custom+1/p", "--html", self.path("r.html"), "--issues"])
+        _, data = html_data(self.path("r.html"))
+        self.assertNotIn("issue_baseline_uncertain", data["comparisons"][0])
+        self.assertEqual(data["skipped"], [])
+
+    def test_partial_issue_failure_writes_outputs_and_exits_1(self):
+        revs = {f"branch:{b}": [revision(f"custom+1/p$a{b}", "2026-12-01T00:00:00Z"),
+                                revision(f"custom+1/p$b{b}", "2026-12-02T00:00:00Z")] for b in ("main", "dev")}
+        deps = lambda loc: [dep("npm+a$1")] if "$a" in loc else [dep("npm+a$2")]  # noqa: E731
+
+        def issues(loc):
+            if loc.endswith("dev"):
+                raise rc.NotReady("building")
+            return [vuln("CVE-1", "npm+a", "2")] if "$b" in loc else []
+
+        with mock.patch.object(rc, "get_revisions", return_value=revs), \
+                mock.patch.object(rc, "get_dependencies", side_effect=deps), \
+                mock.patch.object(rc, "get_issues", side_effect=issues):
+            code, err = run_main_stderr(["--project", "custom+1/p", "--csv", self.path("o.csv"),
+                                         "--issues-csv", self.path("i.csv"), "--output-dir", self.path("out")])
+        self.assertEqual(code, 1)
+        self.assertIn("issue results are incomplete: 1 comparison(s) failed", err)
+        self.assertEqual(len(read_csv(self.path("o.csv"))), 2)
+        self.assertEqual([(r["branch"], r["issue"]) for r in read_csv(self.path("i.csv"))], [("main", "CVE-1")])
+        self.assertEqual(len(read_csv(self.path("out", "issues.csv"))), 1)
 
     def test_issue_on_added_component_is_new_even_without_prior_issues(self):
         issues = {"custom+1/p$a": [], "custom+1/p$b": [vuln("CVE-1", "npm+b", "1")]}
         deps = {"custom+1/p$a": [dep("npm+a$1")], "custom+1/p$b": [dep("npm+a$1"), dep("npm+b$1")]}
         with mock.patch.object(rc, "get_issues", side_effect=lambda loc: issues[loc]), \
                 mock.patch.object(rc, "get_dependencies", side_effect=lambda loc: deps[loc]):
-            run_main(["--project", "custom+1/p", "--issues-csv", self.path("i.csv")])
+            run_main(["--project", "custom+1/p", "--issues-csv", self.path("i.csv"), "--html", self.path("r.html")])
         self.assertEqual([(r["issue"], r["change"]) for r in read_csv(self.path("i.csv"))], [("CVE-1", "new")])
+        _, data = html_data(self.path("r.html"))
+        self.assertNotIn("issue_baseline_uncertain", data["comparisons"][0])
+
+    def test_json_dir_writes_only_revisions_compared(self):
+        # main: a's fetch fails, so a → b is skipped and b is not written although it was fetched.
+        # dev: an empty scan e is bridged (fetched, not compared, not written); c → d is compared.
+        revs = {"branch:main": [revision("custom+1/p$a", "2026-12-01T00:00:00Z"),
+                                revision("custom+1/p$b", "2026-12-02T00:00:00Z")],
+                "branch:dev": [revision("custom+1/p$c", "2026-12-01T00:00:00Z"),
+                               revision("custom+1/p$e", "2026-12-01T12:00:00Z"),
+                               revision("custom+1/p$d", "2026-12-02T00:00:00Z")]}
+        deps = {"custom+1/p$a": [], "custom+1/p$b": [dep("npm+a$2")], "custom+1/p$c": [dep("npm+a$1")],
+                "custom+1/p$e": [], "custom+1/p$d": [dep("npm+a$3")]}
+        with mock.patch.object(rc, "get_revisions", return_value=revs), \
+                mock.patch.object(rc, "get_dependencies", side_effect=failing_once(deps, {"custom+1/p$a"})) as fetch:
+            code = run_main(["--project", "custom+1/p", "--csv", self.path("o.csv"), "--json-dir", self.path("j")])
+        self.assertEqual(code, 0)
+        self.assertIn("custom+1/p$b", [c.args[0] for c in fetch.call_args_list])
+        written = sorted(name.split("-")[0] for name in os.listdir(self.path("j")))
+        self.assertEqual(written, ["custom_1_p_c", "custom_1_p_d"])
 
     def test_skip_project_by_locator_glob_and_title(self):
         with mock.patch.object(rc, "get_revisions") as get_revs:
@@ -339,9 +470,28 @@ class MainOutputTest(ArgsMixin, unittest.TestCase):
             self.assertEqual(get_revs.call_count, 0)
 
     def test_skip_project_leaves_others(self):
-        code = run_main(["--project", "custom+1/p", "--skip-project", "custom+1/other", "--csv", self.path("o.csv")])
+        # The skipped project comes first: the run must go on to the next one.
+        with mock.patch.object(rc, "get_revisions", side_effect=lambda loc: {
+                "branch:main": [revision(f"{loc}$a", "2026-12-01T00:00:00Z"),
+                                revision(f"{loc}$b", "2026-12-02T00:00:00Z")]}) as get_revs, \
+                mock.patch.object(rc, "get_dependencies",
+                                  side_effect=lambda loc: [dep("npm+a$1" if loc.endswith("$a") else "npm+a$2")]):
+            code = run_main(["--project", "custom+1/other", "--project", "custom+1/p",
+                             "--skip-project", "custom+1/other", "--csv", self.path("o.csv")])
         self.assertEqual(code, 0)
-        self.assertEqual(len(read_csv(self.path("o.csv"))), 1)
+        self.assertEqual([c.args[0] for c in get_revs.call_args_list], ["custom+1/p"])
+        self.assertEqual([r["project"] for r in read_csv(self.path("o.csv"))], ["custom+1/p"])
+
+    def test_skip_project_title_pattern_on_csv_only_run(self):
+        titles = {"custom+1/p": "Legacy Service", "custom+1/q": "Payments"}
+        with mock.patch.object(rc, "lookup_project_title", side_effect=lambda loc: titles[loc]) as lookup, \
+                mock.patch.object(rc, "get_revisions", side_effect=lambda loc: {}) as get_revs:
+            code = run_main(["--project", "custom+1/p", "--project", "custom+1/q", "--project", "custom+1/x",
+                             "--skip-project", "Legacy *", "--skip-project", "custom+1/x", "--csv", self.path("o.csv")])
+        self.assertEqual(code, 0)
+        # One lookup per project whose locator doesn't already match a pattern.
+        self.assertEqual([c.args[0] for c in lookup.call_args_list], ["custom+1/p", "custom+1/q"])
+        self.assertEqual([c.args[0] for c in get_revs.call_args_list], ["custom+1/q"])
 
     def test_unique_count_shown_when_changes_repeat_across_branches(self):
         revs = {f"branch:{b}": [revision("custom+1/p$a", "2026-12-01T00:00:00Z"),
@@ -351,6 +501,21 @@ class MainOutputTest(ArgsMixin, unittest.TestCase):
                 mock.patch.object(rc, "get_dependencies", side_effect=deps):
             run_main(["--project", "custom+1/p", "--markdown", self.path("r.md")])
         self.assertIn("2 change rows across 2 branches · 1 unique (1 updated)", read_text(self.path("r.md")))
+
+    def test_unique_count_shown_when_only_issues_repeat(self):
+        # No component changes; the same new issue on two branches.
+        revs = {f"branch:{b}": [revision("custom+1/p$a", "2026-12-01T00:00:00Z"),
+                                revision(f"custom+1/p$b{b}", "2026-12-02T00:00:00Z")] for b in ("main", "dev")}
+        new = [vuln("CVE-0", "npm+a", "1"), vuln("CVE-1", "npm+a", "1")]
+        with mock.patch.object(rc, "get_revisions", return_value=revs), \
+                mock.patch.object(rc, "get_dependencies", side_effect=lambda loc: [dep("npm+a$1")]), \
+                mock.patch.object(rc, "get_issues", side_effect=lambda loc: [] if loc.endswith("$a") else new):
+            run_main(["--project", "custom+1/p", "--issues", "--markdown", self.path("r.md"),
+                      "--html", self.path("r.html")])
+        self.assertIn("_4 issue rows across 2 branches · 2 unique (2 new). The same change", read_text(self.path("r.md")))
+        _, data = html_data(self.path("r.html"))
+        self.assertEqual(data["meta"]["unique"], {"branches": 2, "issue_rows": 4, "issue_count": 2,
+                                                  "issue_totals": {"new": 2}})
 
     def test_no_unique_note_for_a_single_branch(self):
         run_main(["--project", "custom+1/p", "--markdown", self.path("r.md")])
@@ -890,6 +1055,51 @@ class EmptyScanTest(StubbedRunTest):
         code, _ = self.run_csv([[dep("npm+a$1")], None, [dep("npm+a$2")]])
         self.assertNotEqual(code, 0)  # nothing compared, because of failures: nothing written
         self.assertEqual(read_text(self.path("o.csv")), "EXISTING")
+
+    def test_incomplete_next_to_empty_scan_is_a_failure(self):
+        # The empty scan is left out, leaving only the incomplete revision: no pair reaches the
+        # comparison loop, yet the failure is recorded and the existing CSV kept.
+        for deps in ([None, []], [[], None]):
+            with self.subTest(deps=deps):
+                write_text(self.path("o.csv"), "EXISTING")
+                code, _ = self.run_csv(deps)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(read_text(self.path("o.csv")), "EXISTING")
+
+    def test_failed_fetch_while_leaving_out_empty_scans_is_recorded(self):
+        # --summary walks back from the end past the empty r1 to r0, whose fetch fails: the chain is r0 alone.
+        self.REVS, self.DEPS = chain([], [])
+        with mock.patch.object(rc, "get_dependencies",
+                               side_effect=failing_once(self.DEPS, {"custom+1/p$r0"})):
+            code, err = run_main_stderr(["--project", "custom+1/p", "--summary", "--markdown", self.path("r.md")])
+        self.assertNotEqual(code, 0)
+        self.assertIn("r0: could not fetch dependencies (down)", err)
+
+    def test_failed_fetch_is_settled_once(self):
+        # r1's first fetch fails; a second fetch would return an empty list (r0 → r1: everything removed).
+        # The failure is settled: selection and comparison both see it, and r1 is never fetched again.
+        self.REVS, self.DEPS = chain([dep("npm+a$1")], [], [dep("npm+a$2")], [dep("npm+a$3")])
+        with mock.patch.object(rc, "get_dependencies",
+                               side_effect=failing_once(self.DEPS, {"custom+1/p$r1"})) as fetch:
+            code = run_main(["--project", "custom+1/p", "--csv", self.path("o.csv"), "--markdown", self.path("r.md")])
+        self.assertEqual(code, 0)
+        self.assertEqual([c.args[0] for c in fetch.call_args_list].count("custom+1/p$r1"), 1)
+        rows = read_csv(self.path("o.csv"))
+        self.assertEqual(self.pairs(rows), [("r2", "r3")])
+        self.assertFalse([r for r in rows if r["change"] in ("added", "removed")])
+        not_compared = read_text(self.path("r.md")).split("## Not compared")[1]
+        self.assertIn("r0 → r1: could not fetch dependencies (down)", not_compared)
+        self.assertIn("r1 → r2: could not fetch dependencies (down)", not_compared)
+
+    def test_keep_empty_scans_reports_removals(self):
+        code, rows = self.run_csv([[dep("npm+a$1"), dep("npm+b$1")], []], "--keep-empty-scans")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted((r["change"], r["package"]) for r in rows), [("removed", "npm+a"), ("removed", "npm+b")])
+        self.assertNotIn("empty scan", read_text(self.path("r.md")))
+        code, rows = self.run_csv([[dep("npm+a$1")], [], [dep("npm+a$1")]], "--keep-empty-scans", "--summary")
+        self.assertEqual((code, rows), (0, []))  # endpoints r0 → r2 only
+        code, rows = self.run_csv([[dep("npm+a$1")], [], [dep("npm+a$1")]], "--keep-empty-scans")
+        self.assertEqual([(r["change"], r["from_revision"][-2:]) for r in rows], [("removed", "r0"), ("added", "r1")])
 
     def test_empty_scan_left_out_of_issue_comparison(self):
         self.ISSUES = {"custom+1/p$r0": [vuln("CVE-1", "npm+a", "1")], "custom+1/p$r1": [],

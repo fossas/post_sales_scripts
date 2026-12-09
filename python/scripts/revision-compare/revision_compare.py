@@ -144,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="For a branch with a single analysed revision (nothing to diff), report that "
                              "revision's components (and, with --issues, its active issues) as change=baseline "
                              "rows: an inventory, not changes. Default: such branches produce no rows.")
+    parser.add_argument("--keep-empty-scans", action="store_true",
+                        help="Treat resolved scans with 0 dependencies as real states (e.g. a project that removed "
+                             "its last dependency), so changes to and from them are reported. Default: such scans "
+                             "are left out and bridged, since they are mostly failed analyses (20 -> 0 -> 20).")
     parser.add_argument("--include-unchanged", action="store_true",
                         help="Also write a row (change=unchanged) for components (and, with --issues, issues) "
                              "present and unchanged in both revisions.")
@@ -281,11 +285,9 @@ def skipped_by_option(locator: str) -> bool:
 
 
 def lookup_project_branch(locator: str) -> Optional[str]:
-    """The project's default branch in FOSSA, or None when it can't be looked up."""
-    try:
-        data = fossa_get("/v2/projects", {"locators[]": locator, "count": 5})
-    except (requests.RequestException, ValueError):
-        return None
+    """The project's default branch in FOSSA, or None when FOSSA has none set for it.
+    A failed request raises (requests.RequestException / ValueError), so it isn't taken for "none set"."""
+    data = fossa_get("/v2/projects", {"locators[]": locator, "count": 5})
     return next((p.get("branch") for p in data.get("projects") or [] if p.get("id") == locator), None)
 
 
@@ -534,9 +536,10 @@ def diff(old: Dict[str, Dict[str, Dict]], new: Dict[str, Dict[str, Dict]]) -> Li
             b_rest = sorted(b_versions.keys() - both, key=version_key)
             pairs = [(v, v) for v in sorted(both, key=version_key)] + list(zip(a_rest, b_rest))
             pairs += [(v, None) for v in a_rest[len(b_rest):]] + [(None, v) for v in b_rest[len(a_rest):]]
+            # '' is a valid version (a versionless locator), so test for None, not truthiness.
             for a_ver, b_ver in pairs:
-                rows += compare(key, a_versions.get(a_ver) if a_ver else None,
-                                b_versions.get(b_ver) if b_ver else None)
+                rows += compare(key, a_versions.get(a_ver) if a_ver is not None else None,
+                                b_versions.get(b_ver) if b_ver is not None else None)
     return rows
 
 # ============================================================
@@ -703,21 +706,43 @@ def report_meta(comparisons: List[Dict], rows: List[Dict], issue_rows: Optional[
         "comparisons": len(comparisons),
         "totals": {k: v for k, v in totals.items() if v or k not in OPTIONAL_CHANGES},
     }
+    if issue_rows is None:
+        issue_rows = issue_rows_of(comparisons)
     # When the same change shows up on several branches, the totals above count it per branch;
-    # also give the unique count (per project), which is what the org index reports.
+    # also give the unique count (per project), which is what the org index reports. Component
+    # and issue rows are checked apart, with the index's identities.
     unique = counts(once_per_project(rows, COMPONENT_ONCE_KEY))
-    if sum(unique.values()) < len(rows):
-        meta["unique"] = {
-            "rows": len(rows),
-            "branches": len({(r["project"], r["branch"]) for r in rows}),
-            "count": sum(unique.values()),
-            "totals": {k: unique[k] for k in CHANGE_ORDER if unique.get(k)},
-        }
+    unique_issues = counts(once_per_project(issue_rows, ISSUE_ONCE_KEY)) if args.issues else {}
+    repeated = rows if sum(unique.values()) < len(rows) else []
+    repeated_issues = issue_rows if sum(unique_issues.values()) < len(issue_rows) and args.issues else []
+    if repeated or repeated_issues:
+        meta["unique"] = {"rows": len(rows)} if repeated else {}
+        meta["unique"]["branches"] = len({(r["project"], r["branch"]) for r in repeated + repeated_issues})
+        if repeated:
+            meta["unique"].update(count=sum(unique.values()),
+                                  totals={k: unique[k] for k in CHANGE_ORDER if unique.get(k)})
+        if repeated_issues:
+            meta["unique"].update(issue_rows=len(issue_rows), issue_count=sum(unique_issues.values()),
+                                  issue_totals={k: unique_issues[k] for k in ISSUE_CHANGE_ORDER
+                                                if unique_issues.get(k)})
     if args.issues:
-        issue_totals = counts(issue_rows_of(comparisons) if issue_rows is None else issue_rows)
+        issue_totals = counts(issue_rows)
         meta["issue_totals"] = {k: issue_totals.get(k, 0) for k in ISSUE_CHANGE_ORDER
                                 if issue_totals.get(k) or k not in OPTIONAL_CHANGES}
     return meta
+
+
+def unique_note(u: Dict) -> str:
+    """The Markdown text of report_meta()'s unique count (component rows, issue rows or both)."""
+    parts = []
+    if "count" in u:
+        parts.append(f"{u['rows']} change rows across {u['branches']} branches · {u['count']} unique ("
+                     + ", ".join(f"{v} {k}" for k, v in u["totals"].items()) + ")")
+    if "issue_count" in u:
+        across = "" if "count" in u else f" across {u['branches']} branches"
+        parts.append(f"{u['issue_rows']} issue rows{across} · {u['issue_count']} unique ("
+                     + ", ".join(f"{v} {k}" for k, v in u["issue_totals"].items()) + ")")
+    return "; ".join(parts) + ". The same change on several branches is counted once in the org summary."
 
 
 def counts(rows: List[Dict]) -> Dict[str, int]:
@@ -822,11 +847,7 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         "|---|---:|",
         *[f"| {k} | {v} |" for k, v in meta["totals"].items()],
         "",
-        *([f"_{meta['unique']['rows']} change rows across {meta['unique']['branches']} branches · "
-           f"{meta['unique']['count']} unique ("
-           + ", ".join(f"{v} {k}" for k, v in meta["unique"]["totals"].items())
-           + "). The same change on several branches is counted once in the org summary._", ""]
-          if meta.get("unique") else []),
+        *([f"_{unique_note(meta['unique'])}_", ""] if meta.get("unique") else []),
     ]
     out += md_not_compared(skipped, md_cell, "below")
     if args.issues:
@@ -857,7 +878,8 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
         heading = f"[{md_link_text(title)}]({project_url(project)})" + (f" (`{md_cell(project)}`)" if title != project else "")
         out += [f"## {heading} — `{branch}`", ""]
         out += [f"- {comparison_label(c)}: {fmt_counts(c['counts'])}"
-                + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "") for c in comps]
+                + (f" · {fmt_issue_counts(c['issue_counts'])}" if args.issues else "")
+                + (" · issue baseline uncertain" if c.get("issue_baseline_uncertain") else "") for c in comps]
         out.append("")
         for c in comps:
             changed = [r for r in c["rows"] if r["change"] != "unchanged"]
@@ -866,8 +888,11 @@ def write_markdown(path: str, comparisons: List[Dict], rows: List[Dict], skipped
                 continue
             out += [f"### {comparison_label(c)}", ""]
             if issues:
-                out += ["**Issues**", "",
-                        "| Change | Category | Issue | Title | Severity | Package | Version | Fix |",
+                out += ["**Issues**", ""]
+                if c.get("issue_baseline_uncertain"):
+                    out += [f"_Issue baseline uncertain: the older scan `{short(c['from_revision'])}` has no issues "
+                            "in FOSSA, so issues shown as new may already have existed._", ""]
+                out += ["| Change | Category | Issue | Title | Severity | Package | Version | Fix |",
                         "|---|---|---|---|---|---|---|---|"]
                 out += [f"| {r['change']} | {r['category']} | {md_issue(r)} | {md_cell(r['title']) or '—'} | "
                         f"{md_cell(r['severity']) or '—'} | `{md_cell(r['package'])}` | "
@@ -966,6 +991,7 @@ a { color: var(--depth); }
 .arrow { color: var(--muted); }
 .empty { color: var(--muted); padding: 12px; }
 .unique-note { margin: 8px 0 0; }
+.uncertain { margin: 0 12px 6px; color: var(--updated); }
 .project { font-size: 16px; font-weight: 600; margin: 2px 0 4px; }
 .sub-inline { color: var(--muted); font-size: 12px; font-weight: 400; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 details.skipped { border: 0; background: transparent; margin: 0; }
@@ -1072,9 +1098,12 @@ document.getElementById("cards").innerHTML = Object.entries(m.totals)
   .map(([k, v]) => `<div class="card"><div class="n">${v}</div><div class="l">${badge(k)}</div></div>`).join("");
 if (m.unique) {
   const u = m.unique, el = document.getElementById("unique-note");
-  el.textContent = `${u.rows} change rows across ${u.branches} branches · ${u.count} unique (`
-    + Object.entries(u.totals).map(([k, v]) => `${v} ${LABELS[k] || k}`).join(", ")
-    + "). The same change on several branches is counted once in the org summary.";
+  const list = totals => Object.entries(totals).map(([k, v]) => `${v} ${LABELS[k] || k}`).join(", ");
+  const parts = [];
+  if ("count" in u) parts.push(`${u.rows} change rows across ${u.branches} branches · ${u.count} unique (${list(u.totals)})`);
+  if ("issue_count" in u) parts.push(`${u.issue_rows} issue rows${"count" in u ? "" : ` across ${u.branches} branches`}`
+    + ` · ${u.issue_count} unique (${list(u.issue_totals)})`);
+  el.textContent = parts.join("; ") + ". The same change on several branches is counted once in the org summary.";
   el.hidden = false;
 }
 
@@ -1123,7 +1152,8 @@ function render() {
   // Issues ignore the change-type filter; unchanged issues are counted, not listed.
   const keepIssue = r => r.change !== "unchanged"
     && (!q || [r.issue, r.title, r.name, r.purl, r.package].join(" ").toLowerCase().includes(q));
-  const withIssues = c => c.issue_summary ? ` · ${esc(c.issue_summary)}` : "";
+  const withIssues = c => (c.issue_summary ? ` · ${esc(c.issue_summary)}` : "")
+    + (c.issue_baseline_uncertain ? " · issue baseline uncertain" : "");
   const groups = {};
   DATA.comparisons.filter(c => !project || c.project === project)
     .forEach(c => (groups[c.project + "\\u0000" + c.branch] ??= []).push(c));
@@ -1143,7 +1173,9 @@ function render() {
       </table></div>` : `<div class="empty">No matching changes.</div>`;
       const issues = (c.issues || []).filter(keepIssue);
       const hidden = (c.issues || []).filter(r => r.change === "unchanged").length;
-      const issueBody = !m.issue_totals ? "" : `<div class="table-label">Issues</div>` + (issues.length ? `<div class="scroll"><table>
+      const uncertain = c.issue_baseline_uncertain ? `<div class="meta uncertain">Issue baseline uncertain: the older scan
+        <code>${esc(short(c.from_revision))}</code> has no issues in FOSSA, so issues shown as new may already have existed.</div>` : "";
+      const issueBody = !m.issue_totals ? "" : `<div class="table-label">Issues</div>${uncertain}` + (issues.length ? `<div class="scroll"><table>
         <tr><th>Change</th><th>Category</th><th>Issue</th><th>Severity</th><th>Package</th><th>Version</th><th>Depth</th><th>Fix</th></tr>
         ${issues.map(r => `<tr><td>${badge(r.change)}</td><td>${esc(r.category)}</td><td>${issueLink(r)}<div class="sub">${esc(r.title)}</div></td>
           <td>${sevBadge(r.severity)}</td><td>${pkg(r)}</td><td>${vals(r, "version")}</td>
@@ -1221,8 +1253,10 @@ def project_slug(locator: str) -> str:
 
 
 # A change on several branches of one project is counted once in the org summary (index).
-COMPONENT_ONCE_KEY = ("package", "change", "from_version", "to_version")
-ISSUE_ONCE_KEY = ("category", "issue", "package", "change", "from_version", "to_version")
+# Licenses are part of a component change's identity (MIT → Apache-2.0 and MIT → GPL-3.0 stay apart);
+# the title is part of an issue's (for licensing issues it holds the license, as issue_key() does).
+COMPONENT_ONCE_KEY = ("package", "change", "from_version", "to_version", "from_licenses", "to_licenses")
+ISSUE_ONCE_KEY = ("category", "issue", "title", "package", "change", "from_version", "to_version")
 ONCE_PER_PROJECT_NOTE = ("Org counts are per project: a change seen on several branches of a project is counted once. "
                          "Project reports list each branch's changes (and show the unique count); the CSVs list every branch.")
 
@@ -1275,6 +1309,7 @@ def org_summary(checked: List[str], comparisons: List[Dict], rows: List[Dict], s
     for r in issue_rows:
         issues_by_project.setdefault(r["project"], []).append(r)
     comparison_count = Counter(c["project"] for c in comparisons)
+    uncertain = Counter(c["project"] for c in comparisons if c.get("issue_baseline_uncertain"))
     skips = Counter(x["project"] for x in split_skipped(skipped)[0])  # informational notes don't count
     # Baseline rows are an inventory, not changes: counted apart from the total.
     change_keys = ORG_CHANGE_KEYS + (["baseline"] if args.baseline else [])
@@ -1290,6 +1325,9 @@ def org_summary(checked: List[str], comparisons: List[Dict], rows: List[Dict], s
             issue_counts = counts(issues_by_project.get(loc, []))
             entry["issues"] = {k: issue_counts.get(k, 0) for k in issue_keys}
             total += sum(entry["issues"].get(k, 0) for k in ORG_ISSUE_KEYS)
+            if uncertain.get(loc):
+                # Comparisons whose older scan has no issues in FOSSA: their new issues may not be new.
+                entry["issue_baseline_uncertain"] = uncertain[loc]
         entry["total"] = total
         entry["status"] = None if entry["comparisons"] else ("not compared" if entry["skipped"] else "no changes in range")
         projects.append(entry)
@@ -1442,7 +1480,8 @@ function renderProjects() {
   const head = `<tr><th data-k="title">Project${arrow("title")}</th>${
     PCOLS.map(([k, l]) => `<th class="num" data-k="${k}">${l}${arrow(k)}</th>`).join("")}</tr>`;
   const body = list.map(p => {
-    const note = p.skipped && p.comparisons ? `<div class="sub">${p.skipped} not compared</div>` : "";
+    const note = (p.skipped && p.comparisons ? `<div class="sub">${p.skipped} not compared</div>` : "")
+      + (p.issue_baseline_uncertain ? `<div class="sub">issue baseline uncertain in ${p.issue_baseline_uncertain} comparison(s)</div>` : "");
     const cells = p.status ? `<td class="status" colspan="${PCOLS.length}">${esc(p.status)}</td>`
       : PCOLS.map(([k]) => `<td class="num${count(p, k) ? "" : " zero"}">${count(p, k)}</td>`).join("");
     return `<tr><td>${reportLink(p, esc(p.title))}${fossaLink(p)}${note}</td>${cells}</tr>`;
@@ -1562,6 +1601,8 @@ def write_index_markdown(path: str, data: Dict) -> None:
         title = f"[{md_link_text(p['title'])}](projects/{p['slug']}.md)" if p["slug"] else md_cell(p["title"])
         if p["url"].startswith("https://"):
             title += f" ([FOSSA]({p['url']}))"
+        if p.get("issue_baseline_uncertain"):
+            title += f" · _issue baseline uncertain in {p['issue_baseline_uncertain']} comparison(s)_"
         if p["status"]:
             out.append(f"| {title} | {p['status']} |" + " |" * len(cols))
             continue
@@ -1745,17 +1786,25 @@ def main(argv: Optional[List[str]] = None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     _session.headers["Authorization"] = f"Bearer {load_api_key()}"
 
+    # Project locator -> why its default branch could not be looked up (--project runs only).
+    branch_lookup_errors: Dict[str, str] = {}
     if args.project:
         project_locators = args.project
-        # Titles are only shown in the HTML/Markdown reports, so CSV-only runs skip the lookup.
-        if args.html or args.markdown or args.output_dir:
-            for loc in project_locators:
+        # Titles are only shown in the HTML/Markdown reports, so CSV-only runs skip the lookup,
+        # unless a --skip-project pattern may need the title (the locator alone doesn't match it).
+        reports = args.html or args.markdown or args.output_dir
+        for loc in project_locators:
+            if reports or (args.skip_project and not skipped_by_option(loc)):
                 title = lookup_project_title(loc)
                 if title:
                     project_titles[loc] = title
         if args.default_branch or args.max_branches:
             for loc in project_locators:
-                branch = lookup_project_branch(loc)
+                try:
+                    branch = lookup_project_branch(loc)
+                except (requests.RequestException, ValueError) as e:
+                    branch_lookup_errors[loc] = str(e)
+                    continue
                 if branch:
                     project_branches[loc] = branch
     else:
@@ -1767,29 +1816,47 @@ def main(argv: Optional[List[str]] = None):
         project_locators = [p["id"] for p in projects]
         print(f"Checking {len(project_locators)} project(s)")
 
-    dep_cache: Dict[str, Optional[Dict[str, Dict[str, Dict]]]] = {}
-    snapshots: Dict[str, List[Dict]] = {}
+    # Each revision's dependency fetch is settled once: the indexed list, None (incomplete) or the
+    # exception of a failed fetch. Chain selection (empty scans) and the comparisons use that same
+    # result, so a fetch that fails during selection is never retried into a different answer.
+    dep_cache: Dict[str, object] = {}
+    raw_deps: Dict[str, List[Dict]] = {}  # --json-dir: raw lists fetched
+    used: Dict[str, None] = {}  # --json-dir: revisions of completed comparisons and inventories, in order
 
     def deps_for(revision: Dict) -> Optional[Dict[str, Dict[str, Dict]]]:
-        """Indexed dependencies of a revision (cached), or None when FOSSA's list is incomplete."""
+        """Indexed dependencies of a revision (cached), or None when FOSSA's list is incomplete.
+        A failed fetch is cached and raised again."""
         loc = revision["locator"]
         if loc not in dep_cache:
-            deps = get_dependencies(loc)
-            dep_cache[loc] = None if deps is None else index(deps)
-            if deps is not None and args.json_dir:
-                snapshots[loc] = deps  # written after the failure guard, like the other outputs
+            try:
+                deps = get_dependencies(loc)
+            except (requests.RequestException, ValueError) as e:
+                dep_cache[loc] = e
+            else:
+                dep_cache[loc] = None if deps is None else index(deps)
+                if deps is not None and args.json_dir:
+                    raw_deps[loc] = deps
+        if isinstance(dep_cache[loc], Exception):
+            raise dep_cache[loc]
         return dep_cache[loc]
+
+    def dependency_problem(revision: Dict) -> Optional[str]:
+        """Why a revision's (settled) dependencies can't be compared, or None when they can."""
+        try:
+            return None if deps_for(revision) is not None else "FOSSA returned an incomplete dependency list"
+        except (requests.RequestException, ValueError) as e:
+            return f"could not fetch dependencies ({e})"
 
     def is_empty(revision: Dict) -> bool:
         """Whether a revision is an empty scan: FOSSA's complete dependency list for it is empty.
-        An incomplete list or a failed fetch is not: the comparison then reports it as today."""
+        An incomplete list or a failed fetch is not: it stays in the chain and is reported as a failure.
+        With --keep-empty-scans nothing is an empty scan (and nothing is fetched here)."""
+        if args.keep_empty_scans:
+            return False
         try:
-            empty = deps_for(revision) == {}
+            return deps_for(revision) == {}
         except (requests.RequestException, ValueError):
             return False
-        if empty:
-            snapshots.pop(revision["locator"], None)  # never compared, so no snapshot
-        return empty
 
     issue_cache: Dict[str, object] = {}
 
@@ -1826,6 +1893,12 @@ def main(argv: Optional[List[str]] = None):
         if skipped_by_option(project):
             skip(project, "*", "skipped by --skip-project")
             continue
+        if project in branch_lookup_errors:
+            # The branch selection (--default-branch / --max-branches) can't be made: a failure, unlike
+            # a project that has no default branch set, so the no-output guard below still applies.
+            skip(project, "*", f"could not look up the default branch ({branch_lookup_errors[project]})",
+                 failure=True)
+            continue
         if args.default_branch and not project_branches.get(project):
             skip(project, "*", "default branch unknown in FOSSA; not compared")
             continue
@@ -1852,8 +1925,16 @@ def main(argv: Optional[List[str]] = None):
                 skip(project, ref, f"{len(pending)} unanalysed revision(s) in range ignored (no scan data in FOSSA)",
                      kind=INFO)
             chain, empties = revision_chain(resolved), 0
-            if len(chain) >= (1 if args.baseline else 2):  # else nothing to compare: fetch nothing
+            needed = 1 if args.baseline else 2
+            if len(chain) >= needed:  # else nothing to compare: fetch nothing
                 chain, empties = compared_chain(resolved, is_empty)
+                if len(chain) < needed:
+                    # Leaving out empty scans left nothing to compare: a revision whose fetch failed or
+                    # was incomplete is still in the chain, and is recorded here since no pair reports it.
+                    for rev in chain:
+                        problem = dependency_problem(rev)
+                        if problem:
+                            skip(project, ref, f"{short(rev['locator'])}: {problem}", failure=True)
             if empties:
                 skip(project, ref, f"{empties} empty scan(s) (0 dependencies) ignored", kind=INFO)
             before = [r for r in revisions if args.start and created_at(r) < args.start]
@@ -1901,6 +1982,7 @@ def main(argv: Optional[List[str]] = None):
                     issue_rows += issue_inv or []
                     line += " · issues not compared" if issue_inv is None else f" · {len(issue_inv)} issues"
                 comparisons.append(comparison)
+                used[rev["locator"]] = None
                 rows += inv
                 print(line)
                 continue
@@ -1935,24 +2017,24 @@ def main(argv: Optional[List[str]] = None):
                         comparison["issue_fetch_failed"] = True
                         issue_changes = None
                     else:
+                        issue_changes = [{**context, **row} for row in diff_issues(old_issues, new_issues)]
                         # The older revision has no issues at all, yet the newer one has an issue on a
-                        # component at a version the older revision already had: FOSSA has no issue
-                        # results for the older scan, so every issue would wrongly show as new.
+                        # component at a version the older revision already had. FOSSA may have no issue
+                        # results for the older scan (seen on early scans), or the scan was clean and the
+                        # issue is genuinely new: the rows are kept, and the comparison is flagged.
                         # Issues on newly added components alone don't trigger this.
-                        baseline_missing = not old_issues and any(
-                            version in old_deps.get(key[2], {})
-                            for key, versions in new_issues.items() for version in versions)
-                        if baseline_missing:
-                            skip(project, ref, f"{pair}: issues not compared (FOSSA has no issue data "
-                                               f"for {short(old['locator'])})")
-                            issue_changes = None
-                        else:
-                            issue_changes = [{**context, **row} for row in diff_issues(old_issues, new_issues)]
+                        if not old_issues and any(version in old_deps.get(key[2], {})
+                                                  for key, versions in new_issues.items() for version in versions):
+                            comparison["issue_baseline_uncertain"] = True
+                            skip(project, ref, f"{pair}: issue baseline uncertain: older scan {short(old['locator'])} "
+                                               "has no issues in FOSSA; 'new' issues may already have existed",
+                                 kind=INFO)
                     comparison["issues"] = issue_changes or []
                     comparison["issue_counts"] = None if issue_changes is None else counts(issue_changes)
                     issue_rows += issue_changes or []
                     line += f" · {fmt_issue_counts(comparison['issue_counts'])}"
                 comparisons.append(comparison)
+                used.update(dict.fromkeys((old["locator"], new["locator"])))
                 rows += changes
                 print(line)
 
@@ -1961,7 +2043,9 @@ def main(argv: Optional[List[str]] = None):
 
     if args.json_dir:
         os.makedirs(args.json_dir, exist_ok=True)
-        for loc, deps in snapshots.items():
+        # Only revisions used in a completed comparison or inventory: not those only probed while
+        # leaving out empty scans, or left out because the other side of their pair failed.
+        for loc, deps in ((loc, raw_deps[loc]) for loc in used if loc in raw_deps):
             # The sanitized name alone can collide (e.g. "$release/1" vs "$release_1"),
             # so suffix a short hash of the full locator.
             digest = hashlib.sha256(loc.encode("utf-8")).hexdigest()[:10]
@@ -1973,10 +2057,9 @@ def main(argv: Optional[List[str]] = None):
         write_csv(args.csv, CSV_FIELDS, rows)
     # Like the guard above, for issues alone: if no comparison's issues could be fetched, keep
     # any existing issue CSV rather than replacing it with an empty one, and exit 1 at the end.
-    # Only real fetch failures count here; comparisons whose issue baseline was unavailable are
-    # reported as such and do not stop the issue CSV from being written.
-    issues_failed = (args.issues and comparisons and all(c.get("issue_counts") is None for c in comparisons)
-                     and any(c.get("issue_fetch_failed") for c in comparisons))
+    # If only some failed, the issue outputs are written but are incomplete: also exit 1.
+    issue_failures = sum(1 for c in comparisons if c.get("issue_fetch_failed")) if args.issues else 0
+    issues_failed = bool(comparisons) and issue_failures == len(comparisons)
     if issues_failed:
         print("  ! No issues could be fetched for any comparison; the issue CSV was not written.", file=sys.stderr)
     if args.issues_csv and not issues_failed:
@@ -2010,6 +2093,9 @@ def main(argv: Optional[List[str]] = None):
                                    issue_rows, skipped, issues_failed)
         print(f"Wrote {args.output_dir.rstrip('/' + os.sep)}{os.sep} ({', '.join(written)})")
     if issues_failed:
+        sys.exit(1)
+    if issue_failures:
+        print(f"  ! issue results are incomplete: {issue_failures} comparison(s) failed", file=sys.stderr)
         sys.exit(1)
 
 
